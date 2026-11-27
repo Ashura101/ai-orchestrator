@@ -72,3 +72,19 @@ def test_signature_covers_failed_required_checks_only():
     sig = signature([_r("typecheck", TSC), _r("tests", "", 0, "passed"), _r("lint", ESLINT, required=False)])
     assert sig == {"typecheck|tsc:shared/format/index.ts:TS2322",
                    "typecheck|tsc:pods/provider/queue/components/cards.tsx:TS2304"}
+
+
+def test_python_items():
+    unittest_out = """test_rejects_garbage (test_duration.ParseDuration.test_rejects_garbage) ... ok
+======================================================================
+FAIL: test_seconds_are_billed_as_started_minutes (test_duration.ParseDuration.test_seconds_are_billed_as_started_minutes)
+----------------------------------------------------------------------
+ERROR: test_hours_and_minutes (test_duration.ParseDuration)
+Ran 3 tests in 0.001s
+"""
+    assert items(_r("tests", unittest_out)) == {
+        "unittest:test_duration.ParseDuration.test_seconds_are_billed_as_started_minutes",
+        "unittest:test_duration.ParseDuration.test_hours_and_minutes",
+    }
+    pytest_out = "FAILED tests/test_a.py::test_x - AssertionError: 1 != 2\nERROR tests/test_b.py::test_y\n1 failed in 0.2s"
+    assert items(_r("tests", pytest_out)) == {"pytest:tests/test_a.py::test_x", "pytest:tests/test_b.py::test_y"}

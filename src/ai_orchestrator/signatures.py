@@ -19,6 +19,8 @@ _TSC = re.compile(r"^(\S+?)\(\d+,\d+\):\s+error\s+(TS\d+)", re.M)
 _TSC_PRETTY = re.compile(r"^(\S+?):\d+:\d+\s+-\s+error\s+(TS\d+)", re.M)
 _ESLINT_FILE = re.compile(r"^(/\S+|\S+\.(?:[cm]?[jt]sx?|vue))\s*$")
 _ESLINT_ROW = re.compile(r"^\s+\d+:\d+\s+error\s+.*?\s{2,}(\S+)\s*$")
+_UNITTEST = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)", re.M)
+_PYTEST = re.compile(r"^(?:FAILED|ERROR) (\S+::\S+)", re.M)
 _NOISE = re.compile(r"\d+(\.\d+)?\s*(ms|s|m)\b|\d+")
 
 
@@ -46,6 +48,9 @@ def items(r: CheckResult) -> set[str]:
     found |= {f"jest:{m}" for m in _JEST_TEST.findall(t) if not m.startswith("Console")}
     found |= {f"tsc:{f}:{code}" for f, code in _TSC.findall(t) + _TSC_PRETTY.findall(t)}
     found |= {f"eslint:{x}" for x in _eslint(t)}
+    found |= {f"unittest:{cls}.{test}" if not cls.endswith(test) else f"unittest:{cls}"
+              for test, cls in _UNITTEST.findall(t)}
+    found |= {f"pytest:{m}" for m in _PYTEST.findall(t)}
     if not found:
         found = {f"exit {r.exit_code}"} | _generic(t)
     return found
