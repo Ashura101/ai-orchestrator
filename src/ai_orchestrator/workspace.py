@@ -41,6 +41,16 @@ def baseline(root: Path) -> Baseline:
     return Baseline(head=head, branch=branch, dirty=dirty)
 
 
+def fingerprint(root: Path) -> str:
+    """Cheap snapshot of the user's repo: HEAD, status and the content of uncommitted changes."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for args in (("rev-parse", "HEAD"), ("status", "--porcelain", "-uall"), ("diff", "HEAD")):
+        h.update(git(root, *args).encode())
+    return h.hexdigest()
+
+
 def create_worktree(root: Path, dest: Path, branch: str, base: str) -> None:
     git(root, "worktree", "add", "-b", branch, str(dest), base)
 

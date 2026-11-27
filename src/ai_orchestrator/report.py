@@ -65,6 +65,8 @@ def write_final_report(
     ]
     if state.halt_reason:
         lines.append(f"- **Stopped because:** {state.halt_reason}")
+    for w in state.warnings:
+        lines.append(f"- **Warning:** {w}")
     if state.dirty_files:
         lines.append(
             f"- **Note:** your repo had {len(state.dirty_files)} uncommitted change(s). "

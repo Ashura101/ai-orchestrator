@@ -131,8 +131,18 @@ class Orchestrator:
         started = now()
         self.events.emit("agent_started", agent=agent.name, role=role, resume=session_id)
         self.log(f"  {agent.name}: {role}…")
+        repo = Path(self.state.repo)
+        before = ws.fingerprint(repo) if agent is self.gemini else None
         res = agent.run(AgentRequest(role=role, prompt=prompt, cwd=self.wt, session_id=session_id,
                                      max_turns=max_turns, read_only=read_only))
+        if before is not None and ws.fingerprint(repo) != before:
+            # Containment should make this impossible; it's also what you'd see if you edited your repo
+            # during the call, so warn rather than halt.
+            msg = (f"Your repo ({repo}) changed during Gemini call #{len(self.state.calls) + 1} ({role}). "
+                   "If you didn't change it yourself, check `git status` there: an agent may have written outside its worktree.")
+            self.state.warnings.append(msg)
+            self.events.emit("repo_changed_during_agent_call", agent=agent.name, role=role)
+            self.log(f"  WARNING: {msg}")
         cost = res.usage.get("cost_usd")
         if session_id and isinstance(cost, (int, float)):
             # Claude reports the session's cumulative cost; on a resume, record only this call's share.

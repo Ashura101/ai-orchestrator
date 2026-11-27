@@ -33,6 +33,11 @@ class GeminiCfg(BaseModel):
     fallback_model: str | None = "gemini-3.8-flash-high"
     mode: str = "accept-edits"
     sandbox: bool = True
+    # Keep agy's writes inside the worktree (see containment.py). On macOS this
+    # runs agy under sandbox-exec instead of agy's own --sandbox.
+    contain: bool = True
+    # Extra paths agy may write under $HOME when contained (e.g. a tool cache).
+    extra_writable: list[str] = []
     timeout_s: int = 1800
 
 

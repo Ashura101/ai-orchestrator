@@ -1,7 +1,8 @@
 """Antigravity CLI adapter (headless `agy -p`), used for implementation.
 
-Note: `--sandbox` restricts terminal commands only. M0 showed agy's file tool can
-still write outside the working directory, so containment must be added in M3.
+Containment (see containment.py): on macOS agy runs under sandbox-exec with a
+profile that blocks writes outside the worktree; elsewhere it falls back to
+agy's `--sandbox`. Both add per-session file-tool deny rules via `--settings`.
 """
 
 from __future__ import annotations
@@ -10,6 +11,9 @@ import json
 import re
 
 from ..config import GeminiCfg
+from pathlib import Path
+
+from ..containment import seatbelt_available, seatbelt_profile, session_settings
 from .base import AgentRequest, AgentResult, run_process
 
 _QUOTA = re.compile(r"quota|rate.?limit|resource.?exhausted|\b429\b|too many requests", re.I)
@@ -20,8 +24,22 @@ class AntigravityAgent:
 
     def __init__(self, cfg: GeminiCfg):
         self.cfg = cfg
+        self._settings: dict[str, str] = {}
+
+    def settings_json(self, cwd) -> str:
+        key = str(cwd)
+        if key not in self._settings:
+            self._settings[key] = json.dumps(session_settings(cwd))
+        return self._settings[key]
+
+    def profile_path(self, cwd: Path) -> Path:
+        """Write the sandbox profile next to the worktree (the run folder), where agy can't change it."""
+        path = Path(cwd).resolve().parent / "agy-sandbox.sb"
+        path.write_text(seatbelt_profile(Path(cwd), self.cfg.extra_writable))
+        return path
 
     def build_cmd(self, req: AgentRequest, model: str) -> list[str]:
+        walled = self.cfg.contain and seatbelt_available()
         cmd = [
             self.cfg.binary, "-p", req.prompt,
             "--output-format", "json",
@@ -29,10 +47,14 @@ class AntigravityAgent:
             "--mode", "plan" if req.read_only else self.cfg.mode,
             "--print-timeout", f"{self.cfg.timeout_s}s",
         ]
-        if self.cfg.sandbox:
+        if self.cfg.sandbox and not walled:  # agy's sandbox can't run inside sandbox-exec
             cmd.append("--sandbox")
+        if self.cfg.contain:
+            cmd += ["--settings", self.settings_json(req.cwd)]
         if req.session_id:
             cmd += ["--conversation", req.session_id]
+        if walled:
+            cmd = ["sandbox-exec", "-f", str(self.profile_path(req.cwd)), *cmd]
         return cmd
 
     def _once(self, req: AgentRequest, model: str) -> tuple[AgentResult, str]:

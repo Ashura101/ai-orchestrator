@@ -53,7 +53,7 @@ def test_agy_cmd_and_parse(tmp_path):
     binary = fake_cli(tmp_path, "agy", f"echo '{out}'\n")
     agent = AntigravityAgent(GeminiCfg(binary=binary))
     cmd = agent.build_cmd(AgentRequest("implement", "p", tmp_path, session_id="c0"), "gemini-4-hydrogen-high")
-    assert "--sandbox" in cmd and cmd[cmd.index("--mode") + 1] == "accept-edits"
+    assert ("--sandbox" in cmd or cmd[0] == "sandbox-exec") and cmd[cmd.index("--mode") + 1] == "accept-edits"
     assert cmd[cmd.index("--conversation") + 1] == "c0"
     res = agent.run(AgentRequest("implement", "p", tmp_path))
     assert res.ok and res.session_id == "c1" and res.usage["cache_read"] == 5

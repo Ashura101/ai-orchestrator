@@ -67,6 +67,7 @@ class RunState(BaseModel):
     verification: dict[str, str] = Field(default_factory=dict)
     findings: dict[str, int] = Field(default_factory=dict)
     remediated: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     calls: list[AgentCall] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)
     updated_at: str = Field(default_factory=now)
