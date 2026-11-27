@@ -75,3 +75,18 @@ def test_agy_no_fallback_on_other_errors(tmp_path):
     binary = fake_cli(tmp_path, "agy", 'echo "something else broke" >&2; exit 1\n')
     res = AntigravityAgent(GeminiCfg(binary=binary)).run(AgentRequest("implement", "p", tmp_path))
     assert not res.ok and res.model == "gemini-4-hydrogen-high"
+
+
+def test_claude_writer_only_when_allowed(tmp_path, monkeypatch):
+    monkeypatch.setattr("ai_orchestrator.agents.claude.seatbelt_available", lambda: True)
+    wt = tmp_path / "run" / "worktree"
+    wt.mkdir(parents=True)
+    ro = ClaudeCodeAgent(ClaudeCfg()).build_cmd(AgentRequest("implement", "p", wt, read_only=False))
+    assert ro[0] == "claude" and "Read,Grep,Glob" in ro, "a normal Claude agent never gets write tools"
+    w = ClaudeCodeAgent(ClaudeCfg(), can_write=True).build_cmd(AgentRequest("implement", "p", wt, read_only=False))
+    assert w[:2] == ["sandbox-exec", "-f"] and "Bash" in w[w.index("--allowedTools") + 1]
+    assert w[w.index("--permission-mode") + 1] == "acceptEdits"
+    prof = (tmp_path / "run" / "claude-sandbox.sb").read_text()
+    assert "\\.claude" in prof and str(wt.resolve()) in prof
+    audit = ClaudeCodeAgent(ClaudeCfg(), can_write=True).build_cmd(AgentRequest("audit", "p", wt, read_only=True))
+    assert audit[0] == "claude" and "Read,Grep,Glob" in audit

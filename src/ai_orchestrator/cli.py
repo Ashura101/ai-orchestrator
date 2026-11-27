@@ -26,11 +26,15 @@ def _runs_for(repo: Path, config: Path | None) -> tuple[Path, list[Path]]:
 def cmd_run(args: argparse.Namespace) -> int:
     root = ws.repo_root(Path(args.repo))
     cfg = load_config(root, Path(args.config) if args.config else None)
+    size = "solo" if args.solo else args.size
     if args.mock:
         claude, gemini = mock_claude(), mock_gemini()
+    elif args.solo:
+        # Benchmark baseline: Claude alone does the task in the implementer's slot.
+        claude, gemini = ClaudeCodeAgent(cfg.claude), ClaudeCodeAgent(cfg.claude, can_write=True)
     else:
         claude, gemini = ClaudeCodeAgent(cfg.claude), AntigravityAgent(cfg.gemini)
-    state = Orchestrator(cfg, claude, gemini).run(root, args.task, args.size)
+    state = Orchestrator(cfg, claude, gemini).run(root, args.task, size, base=args.base)
     return 0 if state.status in (Status.SUCCEEDED, Status.UNVERIFIED) else 1
 
 
@@ -82,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--size", choices=["small", "large"], default="large",
                      help="large (default): Claude plan + audit. small: Gemini only, halts if it grows")
     run.add_argument("--mock", action="store_true", help="use scripted agents (no model calls)")
+    run.add_argument("--solo", action="store_true",
+                     help="benchmark baseline: Claude alone does the whole task (edits + shell, sandboxed), same checks")
+    run.add_argument("--base", help="commit to branch the worktree from (default: HEAD)")
     run.set_defaults(func=cmd_run)
 
     status = sub.add_parser("status", help="show a run's state (default: latest)")

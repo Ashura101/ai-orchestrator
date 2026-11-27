@@ -65,7 +65,7 @@ Agents never commit. To keep a run's changes, commit in the worktree and merge t
 - **M1 (done):** CLI, worktree isolation, state/event log, adapters + mocks, full mocked pipeline, tests.
 - **M2 (done):** first live run on NeuGo (7-file refactor, succeeded first try). Follow-ups shipped: quoted front matter + YAML repair, per-criterion audit step, per-call cost on resumed sessions.
 - **M3 (done):** agy containment (sandbox-exec + deny rules + repo fingerprint), failure signatures from check output (no JUnit setup needed), Claude debug escalation with a guided fix (verified live: forced stall, Claude found the planted bug plus one more, Gemini applied the fix, $0.28).
+- **M5 (in progress):** `run --solo` runs a Claude-only baseline (Claude does the whole task with edit + shell tools, inside the same write wall; same checks and fix loop, no plan/audit/escalation). `--base <rev>` reruns a task from the commit an earlier run started on.
 - **M4:** per-finding remediation confirmation.
-- **M5:** Claude-only vs hybrid benchmark.
 
 Run tests: `.venv/bin/pytest -q`

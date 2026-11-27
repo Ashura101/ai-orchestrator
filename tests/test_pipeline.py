@@ -238,3 +238,33 @@ def test_resumed_claude_cost_is_per_call(cfg, repo):
     assert state.status is Status.SUCCEEDED
     assert [c.usage["cost_usd"] for c in state.calls if c.agent == "claude"] == [1.0, 0.25, 0.5]
     assert "~$1.75 API-equivalent" in (Path(state.run_dir) / "FINAL_REPORT.md").read_text()
+
+
+def test_solo_baseline_uses_one_agent_without_plan_scope_or_escalation(cfg, repo):
+    def write_many(req):
+        (req.cwd / MOCK_FILE).write_text("x\n")
+        for i in range(10):  # more files than small_max_files: solo has no scope limits
+            (req.cwd / f"extra{i}.txt").write_text("x\n")
+
+    state, claude, gemini = run(cfg, repo, gemini=mock_gemini(write_many), size="solo")
+    assert state.status is Status.SUCCEEDED, state.halt_reason
+    assert claude.requests == []
+    assert [r.role for r in gemini.requests] == ["implement"]
+    assert "only engineer" in gemini.requests[0].prompt and not gemini.requests[0].read_only
+
+
+def test_solo_stuck_halts_without_escalation(cfg, repo):
+    state, claude, gemini = run(cfg, repo, gemini=mock_gemini(lambda req: None), size="solo")
+    assert state.status is Status.HALTED and claude.requests == []
+    assert [r.role for r in gemini.requests] == ["implement", "fix"]
+
+
+def test_base_option_branches_from_given_commit(cfg, repo):
+    first = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    (repo / "LATER.txt").write_text("x\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "later"], cwd=repo, check=True)
+    state = Orchestrator(cfg, mock_claude(), mock_gemini(), log=quiet).run(repo, "t", "large", base=first)
+    assert state.base_sha == first
+    assert not (Path(state.worktree) / "LATER.txt").exists()
+    assert state.status is Status.SUCCEEDED

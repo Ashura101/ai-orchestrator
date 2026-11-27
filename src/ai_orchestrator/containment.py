@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -103,14 +104,19 @@ def _sb_str(p: Path) -> str:
     return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def seatbelt_profile(workspace: Path, extra_writable: list[str] | None = None, home: Path | None = None) -> str:
+def seatbelt_profile(workspace: Path, extra_writable: list[str] | None = None, home: Path | None = None,
+                     agent_state: list[str] | None = None) -> str:
+    """agent_state: paths under home (relative) that the agent CLI itself keeps state in.
+    Each is allowed as a prefix, so `.claude` also covers `.claude.json` and its temp files."""
     home = (home or Path.home()).resolve()
-    writable = [workspace.resolve(), home / ".gemini", home / "Library" / "Caches"]
+    writable = [workspace.resolve(), home / "Library" / "Caches"]
+    prefixes = [home / rel for rel in (agent_state if agent_state is not None else [".gemini"])]
     gd = _git_dir(workspace)
     if gd:
         writable.append(gd)
     writable += [Path(os.path.expanduser(e)).resolve() for e in extra_writable or []]
-    allow = "\n".join(f"  (subpath {_sb_str(p)})" for p in writable)
+    allow = "\n".join([f"  (subpath {_sb_str(p)})" for p in writable] +
+                      [f'  (regex #"^{re.escape(str(p))}")' for p in prefixes])
     return (
         "(version 1)\n"
         "(allow default)\n"

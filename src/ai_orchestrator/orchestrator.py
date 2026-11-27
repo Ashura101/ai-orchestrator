@@ -58,10 +58,13 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ run
 
-    def run(self, repo: Path, task: str, size: str = "large") -> RunState:
-        if size not in ("small", "large"):
-            raise ValueError("size must be 'small' or 'large'")
-        self._init(repo, task, size)
+    def run(self, repo: Path, task: str, size: str = "large", base: str | None = None) -> RunState:
+        """size: "large" (plan, implement, audit), "small" (implement only) or "solo" (benchmark
+        baseline: the implementer agent does the whole task alone; no plan, audit or escalation).
+        base: commit to branch from (default: HEAD)."""
+        if size not in ("small", "large", "solo"):
+            raise ValueError("size must be 'small', 'large' or 'solo'")
+        self._init(repo, task, size, base)
         try:
             self._stage(Stage.PLAN)
             self.plan = self._make_plan()
@@ -91,9 +94,11 @@ class Orchestrator:
 
     # ------------------------------------------------------------ plumbing
 
-    def _init(self, repo: Path, task: str, size: str) -> None:
+    def _init(self, repo: Path, task: str, size: str, base_rev: str | None = None) -> None:
         root = ws.repo_root(repo)
         base = ws.baseline(root)
+        if base_rev:
+            base.head = ws.git(root, "rev-parse", "--verify", f"{base_rev}^{{commit}}").strip()
         run_id = new_run_id()
         run_dir = self.cfg.runs_path / root.name / run_id
         run_dir.mkdir(parents=True)
@@ -112,7 +117,9 @@ class Orchestrator:
         self.log(f"Run {run_id}  ({size})")
         self.log(f"  folder:   {run_dir}")
         if base.dirty:
-            self.log(f"  note: {len(base.dirty)} uncommitted change(s) in your repo are NOT visible to agents (run starts from HEAD)")
+            self.log(f"  note: {len(base.dirty)} uncommitted change(s) in your repo are NOT visible to agents (run starts from a commit)")
+        if base_rev:
+            self.log(f"  base:     {base_rev} ({base.head[:10]})")
         ws.create_worktree(root, worktree, branch, base.head)
         if self.cfg.setup:
             self.log("  setup:    running worktree setup commands")
@@ -196,6 +203,8 @@ class Orchestrator:
 
     def _scope_check(self) -> None:
         assert self.plan is not None
+        if self.state.size == "solo":  # the baseline runs as Claude would on its own: no scope limits
+            return
         changed = self._changed()
         if self.plan.is_small:
             if len(changed) > self.cfg.small_max_files:
@@ -249,7 +258,7 @@ class Orchestrator:
     def _escalate(self, label: str, goal: str, why: str, sig: frozenset[str], history: list[str],
                   session_id: str | None) -> str | None:
         """Claude diagnoses read-only; Gemini applies the fix. Returns Gemini's session id."""
-        if not self.cfg.budgets.debug_escalation:
+        if not self.cfg.budgets.debug_escalation or self.state.size == "solo":
             raise Halt(f"{label}: {why}. Failing:\n{describe(sig)}")
         self.log("  escalating to Claude for a diagnosis")
         diff = ws.diff(self.wt, self.state.base_sha, self.cfg.ignore_changes)
@@ -293,7 +302,7 @@ class Orchestrator:
     # -------------------------------------------------------------- stages
 
     def _make_plan(self) -> Plan:
-        if self.state.size == "small":
+        if self.state.size in ("small", "solo"):
             plan = small_task_plan(self.state.task)
         else:
             res = self._call(self.claude, "plan", _prompt("architect", task=self.state.task),
@@ -321,8 +330,11 @@ class Orchestrator:
         for batch in self.plan.meta.batches:
             self.state.batches[batch.id] = "running"
             self.state.save()
-            prompt = _prompt("implementer", task=self.state.task, plan=self.plan.raw, batch_id=batch.id,
-                             batch_goal=batch.goal, batch_files=", ".join(batch.files), checks=self._checks_desc())
+            if self.state.size == "solo":
+                prompt = _prompt("solo", task=self.state.task, checks=self._checks_desc())
+            else:
+                prompt = _prompt("implementer", task=self.state.task, plan=self.plan.raw, batch_id=batch.id,
+                                 batch_goal=batch.goal, batch_files=", ".join(batch.files), checks=self._checks_desc())
             res = self._call(self.gemini, "implement", prompt)
             self._check_conflict(res)
             try:
