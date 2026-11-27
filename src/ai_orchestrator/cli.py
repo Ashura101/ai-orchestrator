@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,7 +26,17 @@ def _runs_for(repo: Path, config: Path | None) -> tuple[Path, list[Path]]:
     return runs_dir, runs
 
 
+def _keep_awake() -> None:
+    """macOS: hold an idle-sleep assertion until this process exits. A Mac that sleeps
+    mid-run makes timing-sensitive tests fail (seen in M5: jest suites timing out)."""
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    if not args.mock:
+        _keep_awake()
     root = ws.repo_root(Path(args.repo))
     cfg = load_config(root, Path(args.config) if args.config else None)
     size = "solo" if args.solo else args.size
