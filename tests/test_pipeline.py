@@ -57,14 +57,72 @@ def test_out_of_scope_change_halts(cfg, repo):
     assert "UNPLANNED.txt" in state.halt_reason
 
 
-def test_failing_checks_retry_then_halt(cfg, repo):
-    state, _, gemini = run(cfg, repo, gemini=mock_gemini(lambda req: None))
+def test_stuck_fix_loop_escalates_then_halts(cfg, repo):
+    # Gemini never fixes anything: attempt 2 has the same failures as attempt 1, so it escalates
+    # without spending attempt 3, then the guided fix also does nothing and the run halts.
+    state, claude, gemini = run(cfg, repo, gemini=mock_gemini(lambda req: None))
     assert state.status is Status.HALTED
-    assert "after 3 attempts" in state.halt_reason
-    roles = [r.role for r in gemini.requests]
-    assert roles == ["implement", "fix", "fix"]
+    assert "after Claude's diagnosis" in state.halt_reason
+    assert [r.role for r in gemini.requests] == ["implement", "fix", "guided_fix"]
     assert gemini.requests[1].session_id == "mock-gemini-1", "fixes must resume the implementer's session"
+    assert "Create AI_WORK_MOCK.md" in gemini.requests[2].prompt
+    debug = [r for r in claude.requests if r.role == "debug"]
+    assert len(debug) == 1 and debug[0].read_only
+    assert "same failures" in debug[0].prompt
+    assert (Path(state.run_dir) / "DEBUG_batch-b1.md").exists()
     assert state.batches["b1"] == "failed"
+
+
+def test_guided_fix_succeeds(cfg, repo):
+    def only_when_guided(req):
+        if req.role == "guided_fix":
+            (req.cwd / MOCK_FILE).write_text("mock\n")
+
+    state, _, gemini = run(cfg, repo, gemini=mock_gemini(only_when_guided))
+    assert state.status is Status.SUCCEEDED, state.halt_reason
+    assert [r.role for r in gemini.requests] == ["implement", "fix", "guided_fix"]
+
+
+def test_escalation_when_attempts_run_out_with_changing_failures(cfg, repo):
+    cfg.verification[0].run = f"test -f {MOCK_FILE} || (cat attempt.txt; exit 1)"
+    counter = iter(range(100))
+
+    def different_failure_each_time(req):
+        if req.role != "guided_fix":
+            (req.cwd / "attempt.txt").write_text(f"failure flavour {'abcdef'[next(counter)]}\n")
+        else:
+            (req.cwd / MOCK_FILE).write_text("mock\n")
+
+    cfg.ignore_changes = ["attempt.txt"]
+    state, _, gemini = run(cfg, repo, gemini=mock_gemini(different_failure_each_time))
+    assert state.status is Status.SUCCEEDED, state.halt_reason
+    assert [r.role for r in gemini.requests] == ["implement", "fix", "fix", "guided_fix"]
+
+
+def test_diagnosis_plan_problem_halts(cfg, repo):
+    from ai_orchestrator.agents.mock import mock_diagnosis
+
+    claude = mock_claude(diagnosis=mock_diagnosis("plan_problem", "The plan names a file that cannot exist."))
+    state, _, gemini = run(cfg, repo, claude=claude, gemini=mock_gemini(lambda req: None))
+    assert state.status is Status.HALTED
+    assert "problem in the plan" in state.halt_reason
+    assert [r.role for r in gemini.requests] == ["implement", "fix"]
+
+
+def test_diagnosis_unrelated_halts(cfg, repo):
+    from ai_orchestrator.agents.mock import mock_diagnosis
+
+    claude = mock_claude(diagnosis=mock_diagnosis("unrelated", "This test already fails at HEAD."))
+    state, _, _ = run(cfg, repo, claude=claude, gemini=mock_gemini(lambda req: None))
+    assert state.status is Status.HALTED and "unrelated" in state.halt_reason
+
+
+def test_escalation_disabled_halts_when_stuck(cfg, repo):
+    cfg.budgets.debug_escalation = False
+    state, claude, gemini = run(cfg, repo, gemini=mock_gemini(lambda req: None))
+    assert state.status is Status.HALTED and "same failures" in state.halt_reason
+    assert [r.role for r in gemini.requests] == ["implement", "fix"]
+    assert not any(r.role == "debug" for r in claude.requests)
 
 
 def test_fix_succeeds_on_second_attempt(cfg, repo):

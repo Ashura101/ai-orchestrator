@@ -51,11 +51,22 @@ class MockAgent:
         )
 
 
-def mock_claude(plan: str = MOCK_PLAN, audit: str | None = None) -> MockAgent:
+def mock_diagnosis(verdict: str = "fix", root_cause: str = "The mock file was never created.",
+                   instructions: str = f"1. Create {MOCK_FILE} containing the word mock.") -> str:
+    return json.dumps({"verdict": verdict, "root_cause": root_cause,
+                       "instructions": instructions if verdict == "fix" else ""})
+
+
+def mock_claude(plan: str = MOCK_PLAN, audit: str | None = None, diagnosis: str | None = None) -> MockAgent:
     audit_text = audit if audit is not None else mock_audit()
+    diagnosis_text = diagnosis if diagnosis is not None else mock_diagnosis()
 
     def handler(req: AgentRequest) -> str:
-        return audit_text if req.role.startswith("audit") else plan
+        if req.role.startswith("audit"):
+            return audit_text
+        if req.role.startswith("debug"):
+            return diagnosis_text
+        return plan
 
     return MockAgent("claude", handler)
 

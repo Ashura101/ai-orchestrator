@@ -13,6 +13,7 @@ CONFIG_NAME = ".ai-work.yaml"
 class ClaudeMaxTurns(BaseModel):
     plan: int = 30
     audit: int = 30
+    debug: int = 30
 
 
 class ClaudeCfg(BaseModel):
@@ -51,6 +52,9 @@ class VerifyCmd(BaseModel):
 class Budgets(BaseModel):
     max_claude_calls: int = 6
     max_attempts_per_batch: int = 3
+    # When the fix loop is stuck (same failures twice, or attempts used up), ask Claude
+    # to diagnose (read-only), then give Gemini one guided attempt before halting.
+    debug_escalation: bool = True
     max_plan_revisions: int = 1
 
 

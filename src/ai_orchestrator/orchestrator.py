@@ -21,8 +21,10 @@ from . import workspace as ws
 from .agents.base import Agent, AgentRequest, AgentResult
 from .audit import AuditError, AuditReport, parse_audit, render_audit_md
 from .config import Config
+from .debug import DiagnosisError, parse_diagnosis
 from .plan import Plan, PlanError, matches_any, out_of_scope, parse_plan, small_task_plan
 from .report import write_final_report
+from .signatures import describe, signature
 from .state import AgentCall, EventLog, RunState, Stage, Status, now
 from .verification import CheckResult, required_passed, results_md, run_checks, summarize_failures
 
@@ -34,6 +36,10 @@ class Halt(Exception):
 def _prompt(name: str, **values: str) -> str:
     text = resources.files("ai_orchestrator").joinpath("prompts", f"{name}.md").read_text()
     return Template(text).substitute(**values)
+
+
+def _slug(label: str) -> str:
+    return label.replace(" ", "-")
 
 
 def new_run_id() -> str:
@@ -179,7 +185,7 @@ class Orchestrator:
         ok = required_passed(self.checks)
         log_dir = Path(self.state.run_dir) / "checks"
         log_dir.mkdir(exist_ok=True)
-        slug = label.replace(" ", "-")
+        slug = _slug(label)
         for r in self.checks:
             (log_dir / f"{slug}-{r.name}.log").write_text(
                 f"$ {r.command}\n# exit {r.exit_code}, {r.duration_s}s\n\n{r.output_tail}")
@@ -208,20 +214,81 @@ class Orchestrator:
             excerpt = res.text[res.text.index("PLAN_CONFLICT:"):][:600]
             raise Halt(f"implementer reported a plan conflict: {excerpt}")
 
-    def _fix_loop(self, label: str, session_id: str | None) -> None:
-        """Verify; on failure, send failures back to the same Gemini session, up to the budget."""
+    def _fix_loop(self, label: str, goal: str, session_id: str | None, first_reply: str = "") -> None:
+        """Verify; on failure, resume the same Gemini session with the failures. If a fix attempt
+        leaves exactly the same failures, or attempts run out, escalate to Claude for a diagnosis
+        and give Gemini one guided attempt before halting."""
         max_attempts = self.cfg.budgets.max_attempts_per_batch
+        history = [first_reply]
+        prev: frozenset[str] | None = None
         for attempt in range(1, max_attempts + 1):
             self._scope_check()
             if self._verify(f"{label} attempt {attempt}"):
                 return
-            if attempt == max_attempts:
-                raise Halt(f"{label}: checks still failing after {max_attempts} attempts "
-                           "(automatic Claude debug escalation arrives in M3)")
+            sig = signature(self.checks)
+            self.events.emit("failure_signature", label=label, attempt=attempt, items=sorted(sig))
+            stuck = prev is not None and sig == prev
+            if stuck or attempt == max_attempts:
+                why = ("The last fix attempt left exactly the same failures" if stuck
+                       else f"{attempt} attempts did not fix them")
+                if stuck:
+                    self.log("  no progress: same failures as the previous attempt")
+                session_id = self._escalate(label, goal, why, sig, history, session_id)
+                self._scope_check()
+                if self._verify(f"{label} after diagnosis"):
+                    return
+                raise Halt(f"{label}: checks still failing after Claude's diagnosis and a guided fix "
+                           f"(see DEBUG_{_slug(label)}.md). Failing:\n{describe(signature(self.checks))}")
+            prev = sig
             res = self._call(self.gemini, "fix", _prompt("fix", failures=summarize_failures(self.checks)),
                              session_id=session_id)
+            history.append(res.text)
             session_id = res.session_id or session_id
             self._check_conflict(res)
+
+    def _escalate(self, label: str, goal: str, why: str, sig: frozenset[str], history: list[str],
+                  session_id: str | None) -> str | None:
+        """Claude diagnoses read-only; Gemini applies the fix. Returns Gemini's session id."""
+        if not self.cfg.budgets.debug_escalation:
+            raise Halt(f"{label}: {why}. Failing:\n{describe(sig)}")
+        self.log("  escalating to Claude for a diagnosis")
+        diff = ws.diff(self.wt, self.state.base_sha, self.cfg.ignore_changes)
+        limit = self.cfg.audit_max_diff_chars
+        if len(diff) > limit:
+            diff = diff[:limit] + f"\n... [diff truncated at {limit} chars; read the changed files directly]"
+        said = "\n\n".join(f"Attempt {i}:\n{(t or '(no reply)').strip()[-1500:]}"
+                            for i, t in enumerate(history, 1))
+        plan = self.plan.raw if self.plan is not None else "(none)"
+        prompt = _prompt("debugger", task=self.state.task, goal=goal, plan=plan, why=why,
+                         signature=describe(sig, limit=40), failures=summarize_failures(self.checks),
+                         history=said, diff=diff)
+        res = self._call(self.claude, "debug", prompt, max_turns=self.cfg.claude.max_turns.debug, read_only=True)
+        try:
+            dx = parse_diagnosis(res.text)
+        except DiagnosisError as e:
+            self.events.emit("diagnosis_invalid", error=str(e))
+            res = self._call(self.claude, "debug_reformat",
+                             f"Your reply was not valid for the required schema ({e}). Reply with the JSON object only.",
+                             session_id=res.session_id, max_turns=3, read_only=True)
+            try:
+                dx = parse_diagnosis(res.text)
+            except DiagnosisError as e2:
+                raise Halt(f"{label}: debugger output invalid after retry: {e2}") from e2
+        (Path(self.state.run_dir) / f"DEBUG_{_slug(label)}.md").write_text(
+            f"# Diagnosis: {label}\n\n**Verdict:** {dx.verdict}\n\n**Why escalated:** {why}\n\n"
+            f"**Failing:**\n{describe(sig, limit=40)}\n\n## Root cause\n\n{dx.root_cause}\n\n"
+            f"## Instructions\n\n{dx.instructions or '(none)'}\n")
+        self.events.emit("diagnosis", label=label, verdict=dx.verdict, root_cause=dx.root_cause)
+        self.log(f"  diagnosis: {dx.verdict}: {dx.root_cause}")
+        if dx.verdict == "plan_problem":
+            raise Halt(f"{label}: Claude diagnosed a problem in the plan: {dx.root_cause}")
+        if dx.verdict == "unrelated":
+            raise Halt(f"{label}: the failure looks unrelated to this change: {dx.root_cause}")
+        res = self._call(self.gemini, "guided_fix",
+                         _prompt("guided_fix", root_cause=dx.root_cause, instructions=dx.instructions),
+                         session_id=session_id)
+        self._check_conflict(res)
+        return res.session_id or session_id
 
     # -------------------------------------------------------------- stages
 
@@ -259,7 +326,7 @@ class Orchestrator:
             res = self._call(self.gemini, "implement", prompt)
             self._check_conflict(res)
             try:
-                self._fix_loop(f"batch {batch.id}", res.session_id)
+                self._fix_loop(f"batch {batch.id}", batch.goal, res.session_id, res.text)
             except Halt:
                 self.state.batches[batch.id] = "failed"
                 raise
@@ -309,7 +376,7 @@ class Orchestrator:
         prompt = _prompt("remediation", task=self.state.task, plan=self.plan.raw, findings=findings,
                          checks=self._checks_desc())
         res = self._call(self.gemini, "remediate", prompt)
-        self._fix_loop("remediation", res.session_id)
+        self._fix_loop("remediation", "Fix the audit findings sent for remediation.", res.session_id, res.text)
         # M1 records what was sent for remediation; M4 adds per-finding confirmation.
         self.state.remediated = [f.id for f in blocking]
         self.state.save()
