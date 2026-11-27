@@ -1,0 +1,51 @@
+# Example config for the NeuGo React Native repo.
+# Use with:  ai-work --repo ~/Documents/Work/NeuGo --config examples/neugo.ai-work.yaml run "..."
+# or copy it to NeuGo/.ai-work.yaml.
+
+claude:
+  max_turns: {plan: 30, audit: 30}
+
+gemini:
+  model: gemini-4-hydrogen-high
+  fallback_model: gemini-3.8-flash-high
+
+# Worktrees don't contain gitignored files: link the main repo's node_modules, then
+# generate what `yarn install`'s postinstall would (.env, ios/Brand/, bundled.generated.json).
+setup:
+  - ln -s "$AI_WORK_REPO/node_modules" node_modules
+  - node scripts/brand/cli.js ensure
+ignore_changes:
+  - node_modules
+
+# Run these on a clean checkout first: a check that already fails at HEAD makes every run halt.
+verification:
+  - name: typecheck
+    run: npx tsc --noEmit
+    timeout_s: 600
+  - name: tests
+    # --watchman=false: watchman's socket is unavailable in agy's sandbox and in fresh worktrees.
+    # --forceExit: some test leaves a handle open, so jest otherwise never exits.
+    run: npx jest --watchman=false --forceExit --ci
+    timeout_s: 900
+  - name: lint
+    run: npx eslint . --quiet
+    timeout_s: 600
+    required: false   # make required once lint is clean at HEAD
+
+# Small tasks touching these halt; large tasks flag them to the auditor.
+sensitive_paths:
+  - src/core/auth/*
+  - src/core/payments/*
+  - src/core/identity/*
+  - src/core/lock/*
+  - brands/*
+  - config/*
+  - ios/*
+  - android/*
+  - package.json
+  - yarn.lock
+  - package-lock.json
+
+budgets:
+  max_claude_calls: 6
+  max_attempts_per_batch: 3

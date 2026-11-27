@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-orchestrator"
+version = "0.1.0"
+description = "Deterministic orchestrator that splits coding work between Claude Code (plan/audit) and Antigravity CLI (implementation)."
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.9",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ai-work = "ai_orchestrator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_orchestrator"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

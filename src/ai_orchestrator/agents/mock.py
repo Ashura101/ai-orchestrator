@@ -1,0 +1,75 @@
+"""Scripted agents for tests and `ai-work run --mock`. No model is called."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Callable
+
+from .base import AgentRequest, AgentResult
+
+MOCK_FILE = "AI_WORK_MOCK.md"
+
+MOCK_PLAN = f"""---
+objective: Create {MOCK_FILE} to exercise the pipeline
+files:
+  - {MOCK_FILE}
+batches:
+  - id: b1
+    goal: Create {MOCK_FILE}
+    files: [{MOCK_FILE}]
+acceptance_criteria:
+  - {MOCK_FILE} exists
+---
+
+## Approach
+
+Mock plan used to exercise the orchestrator end to end without calling a real model.
+"""
+
+
+def mock_audit(findings: list[dict] | None = None) -> str:
+    return json.dumps({"summary": "Mock audit.", "findings": findings or []})
+
+
+class MockAgent:
+    def __init__(self, name: str, handler: Callable[[AgentRequest], str]):
+        self.name = name
+        self.handler = handler
+        self.requests: list[AgentRequest] = []
+
+    def run(self, req: AgentRequest) -> AgentResult:
+        self.requests.append(req)
+        text = self.handler(req)
+        return AgentResult(
+            ok=True,
+            text=text,
+            session_id=f"mock-{self.name}-{len(self.requests)}",
+            duration_s=0.0,
+            model="mock",
+            usage={"input": 100, "output": 10},
+        )
+
+
+def mock_claude(plan: str = MOCK_PLAN, audit: str | None = None) -> MockAgent:
+    audit_text = audit if audit is not None else mock_audit()
+
+    def handler(req: AgentRequest) -> str:
+        return audit_text if req.role.startswith("audit") else plan
+
+    return MockAgent("claude", handler)
+
+
+def _write_mock_file(cwd: Path) -> None:
+    (cwd / MOCK_FILE).write_text("mock\n")
+
+
+def mock_gemini(action: Callable[[AgentRequest], None] | None = None) -> MockAgent:
+    def handler(req: AgentRequest) -> str:
+        if action is not None:
+            action(req)
+        else:
+            _write_mock_file(req.cwd)
+        return "Done."
+
+    return MockAgent("gemini", handler)

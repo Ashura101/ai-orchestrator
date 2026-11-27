@@ -1,0 +1,182 @@
+"""End-to-end runs with mock agents against a throwaway git repo."""
+
+import json
+import subprocess
+from pathlib import Path
+
+from ai_orchestrator.agents.mock import MOCK_FILE, mock_audit, mock_claude, mock_gemini
+from ai_orchestrator.cli import main
+from ai_orchestrator.orchestrator import Orchestrator
+from ai_orchestrator.state import RunState, Status
+
+quiet = lambda *_: None  # noqa: E731
+
+
+def run(cfg, repo, claude=None, gemini=None, size="large"):
+    claude = claude or mock_claude()
+    gemini = gemini or mock_gemini()
+    state = Orchestrator(cfg, claude, gemini, log=quiet).run(repo, "Create the mock file", size)
+    return state, claude, gemini
+
+
+def test_happy_path_large(cfg, repo):
+    state, claude, gemini = run(cfg, repo)
+    run_dir = Path(state.run_dir)
+    assert state.status is Status.SUCCEEDED
+    assert [c.role for c in state.calls] == ["plan", "implement", "audit"]
+    assert (Path(state.worktree) / MOCK_FILE).exists()
+    assert not (repo / MOCK_FILE).exists(), "the user's repo must not be touched"
+    for name in ("FEATURE_PLAN.md", "AUDIT_REPORT.md", "FINAL_REPORT.md", "state.json", "events.jsonl"):
+        assert (run_dir / name).exists(), name
+    assert "Succeeded" in (run_dir / "FINAL_REPORT.md").read_text()
+    assert (run_dir / "checks" / "final-mockfile.log").read_text().startswith("$ test -f")
+    events = [json.loads(line)["event"] for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    assert events[0] == "run_started" and events[-1] == "run_finished"
+    assert RunState.load(run_dir / "state.json").status is Status.SUCCEEDED
+
+
+def test_claude_requests_are_read_only(cfg, repo):
+    _, claude, _ = run(cfg, repo)
+    assert all(r.read_only for r in claude.requests)
+
+
+def test_small_task_skips_claude(cfg, repo):
+    state, claude, _ = run(cfg, repo, size="small")
+    assert state.status is Status.SUCCEEDED
+    assert claude.requests == []
+
+
+def test_out_of_scope_change_halts(cfg, repo):
+    def write_extra(req):
+        (req.cwd / MOCK_FILE).write_text("x\n")
+        (req.cwd / "UNPLANNED.txt").write_text("x\n")
+
+    state, _, _ = run(cfg, repo, gemini=mock_gemini(write_extra))
+    assert state.status is Status.HALTED
+    assert "outside the plan" in state.halt_reason
+    assert "UNPLANNED.txt" in state.halt_reason
+
+
+def test_failing_checks_retry_then_halt(cfg, repo):
+    state, _, gemini = run(cfg, repo, gemini=mock_gemini(lambda req: None))
+    assert state.status is Status.HALTED
+    assert "after 3 attempts" in state.halt_reason
+    roles = [r.role for r in gemini.requests]
+    assert roles == ["implement", "fix", "fix"]
+    assert gemini.requests[1].session_id == "mock-gemini-1", "fixes must resume the implementer's session"
+    assert state.batches["b1"] == "failed"
+
+
+def test_fix_succeeds_on_second_attempt(cfg, repo):
+    def second_time(req):
+        if req.role == "fix":
+            (req.cwd / MOCK_FILE).write_text("fixed\n")
+
+    state, _, gemini = run(cfg, repo, gemini=mock_gemini(second_time))
+    assert state.status is Status.SUCCEEDED
+    assert [r.role for r in gemini.requests] == ["implement", "fix"]
+
+
+def test_high_finding_is_remediated_medium_is_not(cfg, repo):
+    audit = mock_audit([
+        {"id": "F1", "severity": "high", "location": "AI_WORK_MOCK.md:1", "issue": "bad",
+         "failure_scenario": "breaks", "remediation": "fix it"},
+        {"id": "F2", "severity": "medium", "location": "AI_WORK_MOCK.md:1", "issue": "meh",
+         "failure_scenario": "rare", "remediation": "later"},
+    ])
+    state, _, gemini = run(cfg, repo, claude=mock_claude(audit=audit))
+    assert state.status is Status.SUCCEEDED
+    assert [r.role for r in gemini.requests] == ["implement", "remediate"]
+    assert "[F1]" in gemini.requests[1].prompt and "[F2]" not in gemini.requests[1].prompt
+    assert state.remediated == ["F1"]
+
+
+def test_plan_conflict_halts(cfg, repo):
+    gemini = mock_gemini()
+    gemini.handler = lambda req: "PLAN_CONFLICT: the file the plan names does not exist"
+    state, _, _ = run(cfg, repo, gemini=gemini)
+    assert state.status is Status.HALTED
+    assert "plan conflict" in state.halt_reason
+
+
+def test_invalid_plan_gets_one_revision(cfg, repo):
+    from ai_orchestrator.agents.mock import MOCK_PLAN
+
+    answers = iter(["not a plan", MOCK_PLAN])
+    claude = mock_claude()
+    claude.handler = lambda req: next(answers) if req.role.startswith("plan") else mock_audit()
+    state, _, _ = run(cfg, repo, claude=claude)
+    assert state.status is Status.SUCCEEDED
+    assert [r.role for r in claude.requests] == ["plan", "plan_revision", "audit"]
+
+
+def test_claude_budget_halts(cfg, repo):
+    cfg.budgets.max_claude_calls = 1
+    state, _, _ = run(cfg, repo)
+    assert state.status is Status.HALTED
+    assert "budget" in state.halt_reason
+
+
+def test_no_checks_configured_is_unverified(cfg, repo):
+    cfg.verification = []
+    state, _, _ = run(cfg, repo)
+    assert state.status is Status.UNVERIFIED
+
+
+def test_dirty_user_changes_preserved(cfg, repo):
+    (repo / "README.md").write_text("user edit in progress\n")
+    state, _, _ = run(cfg, repo)
+    assert (repo / "README.md").read_text() == "user edit in progress\n"
+    assert state.dirty_files == ["README.md"]
+    assert (Path(state.worktree) / "README.md").read_text() == "# test repo\n"
+
+
+def test_cli_mock_run_status_list(cfg, repo, tmp_path, capsys):
+    conf = tmp_path / "conf.yaml"
+    conf.write_text(f"runs_root: {cfg.runs_root}\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n")
+    assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock"]) == 0
+    assert main(["--repo", str(repo), "--config", str(conf), "status"]) == 0
+    assert "succeeded" in capsys.readouterr().out
+    assert main(["--repo", str(repo), "--config", str(conf), "list"]) == 0
+
+
+def test_setup_symlink_is_not_a_change(cfg, repo):
+    (repo / ".gitignore").write_text("node_modules/\n")
+    (repo / "node_modules").mkdir()
+    subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "ignore"],
+                   cwd=repo, check=True)
+    cfg.setup = ['ln -s "$AI_WORK_REPO/node_modules" node_modules']
+    cfg.ignore_changes = ["node_modules"]
+    state, _, _ = run(cfg, repo)
+    assert (Path(state.worktree) / "node_modules").is_symlink()
+    assert state.status is Status.SUCCEEDED, state.halt_reason
+
+
+def test_worktree_branch_created(cfg, repo):
+    state, _, _ = run(cfg, repo)
+    branches = subprocess.run(["git", "branch", "--list", state.branch], cwd=repo, capture_output=True, text=True).stdout
+    assert state.branch in branches
+
+
+def test_resumed_claude_cost_is_per_call(cfg, repo):
+    """Claude reports cumulative session cost; a resume must record only its own share."""
+    from ai_orchestrator.agents.mock import MOCK_PLAN, MockAgent
+
+    answers = iter([("not a plan", 1.0), (MOCK_PLAN, 1.25)])
+
+    class SessionClaude(MockAgent):
+        def run(self, req):
+            res = super().run(req)
+            if req.role.startswith("plan"):
+                res.text, cost = next(answers)
+                res.session_id = "s1"
+            else:
+                res.text, cost, res.session_id = mock_audit(), 0.5, "s2"
+            res.usage = {"input": 1, "output": 1, "cost_usd": cost}
+            return res
+
+    state, _, _ = run(cfg, repo, claude=SessionClaude("claude", lambda req: ""))
+    assert state.status is Status.SUCCEEDED
+    assert [c.usage["cost_usd"] for c in state.calls if c.agent == "claude"] == [1.0, 0.25, 0.5]
+    assert "~$1.75 API-equivalent" in (Path(state.run_dir) / "FINAL_REPORT.md").read_text()

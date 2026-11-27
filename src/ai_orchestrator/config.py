@@ -1,0 +1,80 @@
+"""Configuration: defaults, overridden by a per-project `.ai-work.yaml`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+
+CONFIG_NAME = ".ai-work.yaml"
+
+
+class ClaudeMaxTurns(BaseModel):
+    plan: int = 30
+    audit: int = 30
+
+
+class ClaudeCfg(BaseModel):
+    binary: str = "claude"
+    model: str | None = None  # None = the account's default model
+    max_turns: ClaudeMaxTurns = Field(default_factory=ClaudeMaxTurns)
+    timeout_s: int = 900
+    # Remove ANTHROPIC_API_KEY from the environment so Claude Code uses the
+    # logged-in (org seat) account rather than silently billing an API key.
+    strip_api_key: bool = True
+
+
+class GeminiCfg(BaseModel):
+    binary: str = "agy"
+    model: str = "gemini-4-hydrogen-high"
+    # Used only when the primary model fails with a quota/rate-limit error.
+    # Set to null to disable fallback entirely.
+    fallback_model: str | None = "gemini-3.8-flash-high"
+    mode: str = "accept-edits"
+    sandbox: bool = True
+    timeout_s: int = 1800
+
+
+class VerifyCmd(BaseModel):
+    name: str
+    run: str
+    timeout_s: int = 600
+    required: bool = True
+
+
+class Budgets(BaseModel):
+    max_claude_calls: int = 6
+    max_attempts_per_batch: int = 3
+    max_plan_revisions: int = 1
+
+
+class Config(BaseModel):
+    claude: ClaudeCfg = Field(default_factory=ClaudeCfg)
+    gemini: GeminiCfg = Field(default_factory=GeminiCfg)
+    # Shell commands run in the new worktree before any agent starts, with
+    # $AI_WORK_REPO set to the original repo root (e.g. to link node_modules).
+    setup: list[str] = Field(default_factory=list)
+    # Paths created by setup (e.g. a node_modules symlink) that must never count as changes.
+    ignore_changes: list[str] = Field(default_factory=list)
+    verification: list[VerifyCmd] = Field(default_factory=list)
+    # Globs. Small tasks touching these halt; large tasks flag them to the auditor.
+    sensitive_paths: list[str] = Field(default_factory=list)
+    budgets: Budgets = Field(default_factory=Budgets)
+    remediate_severities: list[str] = Field(default_factory=lambda: ["critical", "high"])
+    # A small task changing more files than this halts and should be re-run as large.
+    small_max_files: int = 5
+    audit_max_diff_chars: int = 80_000
+    runs_root: str = "~/.ai-work/runs"
+
+    @property
+    def runs_path(self) -> Path:
+        return Path(self.runs_root).expanduser()
+
+
+def load_config(repo_root: Path, override: Path | None = None) -> Config:
+    path = override if override is not None else repo_root / CONFIG_NAME
+    if override is not None and not path.exists():
+        raise FileNotFoundError(f"config file not found: {path}")
+    data = yaml.safe_load(path.read_text()) if path.exists() else None
+    return Config.model_validate(data or {})
