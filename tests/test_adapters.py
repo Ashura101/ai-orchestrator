@@ -90,3 +90,10 @@ def test_claude_writer_only_when_allowed(tmp_path, monkeypatch):
     assert "\\.claude" in prof and str(wt.resolve()) in prof
     audit = ClaudeCodeAgent(ClaudeCfg(), can_write=True).build_cmd(AgentRequest("audit", "p", wt, read_only=True))
     assert audit[0] == "claude" and "Read,Grep,Glob" in audit
+
+
+def test_claude_model_is_pinned_by_default(tmp_path):
+    cmd = ClaudeCodeAgent(ClaudeCfg()).build_cmd(AgentRequest("plan", "p", tmp_path))
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-5-5"
+    unpinned = ClaudeCodeAgent(ClaudeCfg(model=None)).build_cmd(AgentRequest("plan", "p", tmp_path))
+    assert "--model" not in unpinned

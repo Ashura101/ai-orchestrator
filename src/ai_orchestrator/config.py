@@ -20,7 +20,9 @@ class ClaudeMaxTurns(BaseModel):
 
 class ClaudeCfg(BaseModel):
     binary: str = "claude"
-    model: str | None = None  # None = the account's default model
+    # Pinned so runs don't follow the account default (which changed from Fable 5.2 to Opus 5.5 mid-benchmark).
+    # null = the account's default model.
+    model: str | None = "claude-opus-5-5"
     max_turns: ClaudeMaxTurns = Field(default_factory=ClaudeMaxTurns)
     timeout_s: int = 900
     # Remove ANTHROPIC_API_KEY from the environment so Claude Code uses the
