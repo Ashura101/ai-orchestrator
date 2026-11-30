@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
+
 from pydantic import BaseModel, Field
 
 CONFIG_NAME = ".ai-work.yaml"
@@ -24,6 +26,12 @@ class ClaudeCfg(BaseModel):
     # Remove ANTHROPIC_API_KEY from the environment so Claude Code uses the
     # logged-in (org seat) account rather than silently billing an API key.
     strip_api_key: bool = True
+    # "plan": run the audit by resuming the planner's session, so the repo context it already
+    # loaded is a cheap cache read instead of a fresh load. "fresh": a new, independent session.
+    audit_session: Literal["fresh", "plan"] = "fresh"
+    # Resume only if the plan finished this recently; after the prompt cache expires a resume
+    # reloads the planner's whole (larger) context and costs more than a fresh session.
+    audit_resume_max_age_s: int = 3000
 
 
 class GeminiCfg(BaseModel):

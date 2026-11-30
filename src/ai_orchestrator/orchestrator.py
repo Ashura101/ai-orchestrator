@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
@@ -353,10 +354,25 @@ class Orchestrator:
         if len(diff) > limit:
             diff = diff[:limit] + f"\n... [diff truncated at {limit} chars; read the changed files directly]"
         sensitive = [f for f in changed if matches_any(f, self.cfg.sensitive_paths)]
-        prompt = _prompt("auditor", task=self.state.task, plan=self.plan.raw, checks=results_md(self.checks),
+        session = self._plan_session_for_audit()
+        if session:
+            intro = (
+                "Change of role: you planned this task earlier in this session. Another model has now implemented "
+                "your plan, and you are reviewing its work. Judge the code, not your intentions: do not assume it "
+                "followed the plan. Files you read while planning may have changed since, so re-read any file "
+                "you rely on. You have read-only access to the repository in the current directory, which contains "
+                "the changes. Your plan above is the plan to check against.")
+        else:
+            intro = (
+                "You are an independent code reviewer in an automated coding pipeline. Another model implemented "
+                "the change below. Do not trust that it is correct: verify against the code. You have read-only "
+                "access to the repository in the current directory, which contains the changes.\n\n"
+                f"Task:\n{self.state.task}\n\nPlan the implementation was meant to follow:\n{self.plan.raw}")
+        prompt = _prompt("auditor", intro=intro, checks=results_md(self.checks),
                          changed="\n".join(f"- {f}" for f in changed) or "(none)",
                          sensitive=", ".join(sensitive) or "none", diff=diff)
-        res = self._call(self.claude, "audit", prompt, max_turns=self.cfg.claude.max_turns.audit, read_only=True)
+        res = self._call(self.claude, "audit", prompt, session_id=session,
+                         max_turns=self.cfg.claude.max_turns.audit, read_only=True)
         try:
             report = parse_audit(res.text)
         except AuditError as e:
@@ -375,6 +391,27 @@ class Orchestrator:
         self.state.save()
         self.log(f"  audit: {', '.join(f'{n} {s}' for s, n in report.counts().items())}")
         return report
+
+    def _plan_session_for_audit(self) -> str | None:
+        """The planner's session id, if config asks to audit in it and its prompt cache is likely still warm."""
+        if self.cfg.claude.audit_session != "plan":
+            return None
+        plans = [c for c in self.state.calls if c.agent == "claude" and c.role in ("plan", "plan_revision")
+                 and c.ok and c.session_id]
+        if not plans:
+            return None
+        last = plans[-1]
+        try:
+            ended = datetime.fromisoformat(last.started_at).timestamp() + (last.duration_s or 0)
+        except (TypeError, ValueError):
+            return None
+        age = time.time() - ended
+        if age > self.cfg.claude.audit_resume_max_age_s:
+            self.events.emit("audit_resume_skipped", age_s=round(age))
+            self.log(f"  plan session is {age / 60:.0f} min old; auditing in a fresh session")
+            return None
+        self.events.emit("audit_resume", session_id=last.session_id, age_s=round(age))
+        return last.session_id
 
     def _remediate(self) -> None:
         assert self.audit is not None and self.plan is not None

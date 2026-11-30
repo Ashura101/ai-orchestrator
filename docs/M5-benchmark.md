@@ -43,7 +43,7 @@ All three share the worktree, the orchestrator's checks (tsc, jest, eslint) and 
 
 ## Findings
 
-1. **For tasks like these, the hybrid costs Claude more than Claude doing the task alone** (2.2–2.3× the cost, ~2× the wall time). The architect must explore the repo *and* write a long plan (5–12k output tokens, the most expensive kind), and the audit re-reads the change. A small refactor's implementation output is tiny by comparison, so there is nothing for Gemini to save.
+1. **For tasks like these, the hybrid costs Claude more than Claude doing the task alone** (2.2–2.3× the cost, ~2× the wall time). The cause is context loading, not output. Fitting the per-token prices to the reported costs (exact to the cent) gives, for Fable 5.2, $16/M for cache writes (every token added to a session's context: system prompt, tools, NeuGo's 15k-token CLAUDE.md, the prompt, each file read), $40/M for output and $0.20/M for cache reads. Cache writes are 71–97% of every call's cost, while output is only $0.02–0.50 per call. The hybrid loads context 2.2–2.4× as many times (T1: 128k tokens written vs 59k for Claude-only; T2: 164k vs 70k), because it starts two sessions, each paying the startup context; the planner explores more than an implementer would, since it must specify everything for another agent; and the auditor re-reads what the planner already read. What Gemini takes over (writing the edits) is the cheap part.
 2. **Gemini-only spent $0 of Claude and was correct on both**, with somewhat thinner tests and docs. Claude stays available as the stall diagnoser, which costs ~$0.28 when needed (M3 live test).
 3. The plan was not what avoided the T2 trap: all three modes avoided it.
 
@@ -53,3 +53,28 @@ All three share the worktree, the orchestrator's checks (tsc, jest, eslint) and 
 - **Use the hybrid only where planning earns its cost:** ambiguous or cross-cutting work, sensitive areas (auth, payments), or tasks large enough that implementation output dominates exploration. That case is **not yet measured**: the next benchmark should be a bigger feature task.
 - **When Claude quota isn't the constraint, Claude-only beats the hybrid** on cost, time and quality for small work.
 - Cheaper hybrid options to try: cap plan length, run the audit only when the diff is large or touches sensitive paths, or make the audit opt-in.
+
+## Follow-up (2026-11-30): audit in the planner's session
+
+`claude.audit_session: plan` runs the audit by resuming the planner's session (if the plan ended under `audit_resume_max_age_s` ago, default 50 min, so the 1-hour prompt cache is still warm). The repo context the planner loaded is then a $0.20/M cache read instead of a $16/M write, and the prompt drops the plan (it's already in context). Both hybrid tasks were re-run with it from the same base commits.
+
+The account's default model changed from Fable 5.2 to Opus 5.5 between the two runs (Opus 5.5 fits $8/M write, $20/M output, $0.20/M read: half the price). To compare like with like, every call below is priced at Fable 5.2 rates from its token counts.
+
+| | T1 fresh audit | T1 resumed audit | T2 fresh audit | T2 resumed audit |
+| --- | --- | --- | --- | --- |
+| Context written | 54.7k | 19.3k | 76.3k | 10.6k |
+| Context read | 67k | 339k | 156k | 95k |
+| Turns | 4 | 4 | 12 | 1 |
+| **Audit cost (Fable rates)** | $0.91 | **$0.45** | $1.40 | **$0.23** |
+| **Hybrid total (Fable rates)** | $2.48 | **$1.69** | $3.37 | **$2.15** |
+| Claude-only | $1.15 | | $1.45 | |
+| Hybrid / Claude-only | 2.2× | **1.5×** | 2.3× | **1.5×** |
+
+(T1's total also dropped because the plan no longer needed a YAML revision; the audit alone saved $0.46.)
+
+Both runs succeeded. Findings:
+
+- **T1:** the resumed audit raised two real medium findings: the queue card's `dayAndTime` and the calendar's accessibility label have no test pinning their text. These are exactly the gaps T2 was written to close. The earlier fresh T1 audit predates the acceptance-criteria step in the auditor prompt, so it isn't a fair comparison.
+- **T2:** both audits raised the same single low finding (no automated test proves the lint rule fires or that the colour ban survives). The resumed audit did it in one turn, without opening any file, working from the diff and what it learned while planning. That is the trade-off: a resumed auditor is reviewing against its own plan, with its own memory of the code, so it is less independent and may skip re-reading. Nothing was missed here, but n=1.
+
+**Verdict:** auditing in the planner's session cuts the audit's cost by 50–85% and the hybrid's overhead over Claude-only from ~2.2× to ~1.5×. The hybrid still costs more than Claude-only on small tasks.

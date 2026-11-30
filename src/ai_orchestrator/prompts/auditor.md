@@ -1,10 +1,4 @@
-You are an independent code reviewer in an automated coding pipeline. Another model implemented the change below. Do not trust that it is correct: verify against the code. You have read-only access to the repository in the current directory, which contains the changes.
-
-Task:
-$task
-
-Plan the implementation was meant to follow:
-$plan
+$intro
 
 Verification run by the orchestrator:
 $checks

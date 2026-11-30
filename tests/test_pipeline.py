@@ -268,3 +268,29 @@ def test_base_option_branches_from_given_commit(cfg, repo):
     assert state.base_sha == first
     assert not (Path(state.worktree) / "LATER.txt").exists()
     assert state.status is Status.SUCCEEDED
+
+
+def test_audit_is_fresh_session_by_default(cfg, repo):
+    _, claude, _ = run(cfg, repo)
+    audit = next(r for r in claude.requests if r.role == "audit")
+    assert audit.session_id is None
+    assert "independent code reviewer" in audit.prompt and "Plan the implementation" in audit.prompt
+
+
+def test_audit_can_resume_plan_session(cfg, repo):
+    cfg.claude.audit_session = "plan"
+    state, claude, _ = run(cfg, repo)
+    assert state.status is Status.SUCCEEDED
+    plan_session = next(c.session_id for c in state.calls if c.role == "plan")
+    audit = next(r for r in claude.requests if r.role == "audit")
+    assert audit.session_id == plan_session and audit.read_only
+    assert "Change of role" in audit.prompt and "Plan the implementation" not in audit.prompt
+    assert "Diff against the base commit" in audit.prompt
+
+
+def test_stale_plan_session_audits_fresh(cfg, repo):
+    cfg.claude.audit_session = "plan"
+    cfg.claude.audit_resume_max_age_s = -1
+    _, claude, _ = run(cfg, repo)
+    audit = next(r for r in claude.requests if r.role == "audit")
+    assert audit.session_id is None and "independent code reviewer" in audit.prompt
