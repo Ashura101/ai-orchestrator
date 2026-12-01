@@ -138,3 +138,32 @@ The audit itself is unreliable at this size. Both diffs were over `audit_max_dif
 - audit per batch/milestone instead of one truncated diff at the end;
 - verify each finding before remediating it, and confirm each fix afterwards (M4);
 - then remediate medium findings too.
+
+## Feature benchmark, round 2 (2026-12-01): hybrid with per-batch review (M4)
+
+Same task, same base, approved with the same 7 decisions as answers. The run halted once, because the user's `yarn ios` build pushed the load to ~400 on 10 cores and jest timed out. That led to the load guard, the recheck on "unrelated" and `ai-work resume`, after which it resumed and succeeded. Machine time was ~70 min, excluding the halt.
+
+| | Hybrid v1 (final audit) | Hybrid v2 (per-batch review) | Claude-only |
+| --- | --- | --- | --- |
+| Claude cost | $2.70 | $6.13 ($4.98 without the overload diagnosis $0.65 and the answers revision $0.50) | $5.07 |
+| of which review | $1.10 (1 audit) | $3.38 (4 audits $2.50 + 4 verifications $0.88) | — |
+| Machine time | 37 min | ~70 min | 15 min |
+| Review findings in-run | 1 high, 2 medium (high fixed) | 5, all low (none sent) | — |
+
+Verified issues in the final result (same fresh audit, every finding checked by hand):
+
+- **Hybrid v2:**
+  - high: foreground pushes read the provider's alert prefs from a cache that only the two prefs screens keep alive (60 s), so a provider who turned Ring off still gets ring+vibrate while the app is open;
+  - high: after enabling notifications in phone Settings, the device is never registered for push until restart;
+  - medium: admin pushes have no deep link (decision 6);
+  - medium: quiet-hours time zone never re-synced (decision 3);
+  - 2 low.
+  - It avoided v1's patient-channel regression, and plays the iOS Ring sound.
+- **Claude-only** gets both highs right: it uses the server-chosen channel, and re-registers on return from Settings when permission is granted.
+
+Conclusions:
+
+1. **Per-batch review did not raise quality here and cost 3× the single audit.** Its blind spot is integration across batches. Both highs come from code in one batch (the push resolver, the settings screen) relying on behaviour defined in another (cache lifetime, registration). Each batch looked fine alone; all 5 in-run findings were low.
+2. **Implementation variance dominates.** Two hybrid runs of the same plan-and-task differed more from each other than either did from Claude-only, and in different places. n=1 per cell can't separate the pipeline from luck.
+3. **Claude-only made the better design calls at the judgement-heavy points** in both comparisons. It also did the whole thing for $5.07 on Opus.
+4. Waste fixed: findings below the remediation bar are no longer verified ($0.88 here).

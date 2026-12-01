@@ -150,3 +150,11 @@ def test_verification_can_be_turned_off(cfg, repo):
     state, _, _ = run(cfg, claude)
     assert "audit_verify" not in [c.role for c in state.calls]
     assert state.finding_log[0].verdict == "unverified" and state.finding_log[0].status == "fixed"
+
+
+def test_low_findings_are_not_verified(cfg, repo):
+    setup(cfg, repo)
+    state, _, _ = run(cfg, ScriptedClaude(audit=[mock_audit([finding("F1", "low")])]))
+    assert state.status is Status.SUCCEEDED
+    assert "audit_verify" not in [c.role for c in state.calls]
+    assert state.finding_log[0].status == "not_sent" and state.finding_log[0].verdict == "unverified"

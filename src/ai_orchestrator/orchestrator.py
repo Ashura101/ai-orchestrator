@@ -523,7 +523,8 @@ class Orchestrator:
         self.state.reviews.append(review_id)
         self.state.finding_log += records
         self.state.save()
-        if records and self.cfg.verify_findings:
+        # Verify only what would be sent for fixing: checking a finding nobody will act on costs Claude for nothing.
+        if self.cfg.verify_findings and any(r.severity in self.cfg.remediate_severities for r in records):
             res = self._call(self.claude, "audit_verify", _prompt("audit_verify", findings=_findings_md(report.findings)),
                              session_id=session, max_turns=self.cfg.claude.max_turns.audit, read_only=True)
             verdicts = {v.id.removeprefix(prefix): v for v in self._parsed(res, parse_verdicts, "audit_verify").verdicts}
