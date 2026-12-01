@@ -1,5 +1,63 @@
 # ai-orchestrator
 
+> **This project failed to meet its core requirement.** Using Gemini (Antigravity CLI) as the coding agent and Claude as the judgement layer did **not** save Claude tokens at comparable quality on the work it was built for: vague, feature-sized tasks. For that work, use Claude on its own.
+
+## Why it failed (v0.2.0 findings)
+
+Measured on NeuGo (React Native) with Claude Opus 5.5. Claude cost is the API-equivalent figure Claude Code reports, which is a proxy for seat usage. Full data: [`docs/M5-benchmark.md`](docs/M5-benchmark.md).
+
+**Vague feature** ("Implement notifications for providers", 34–35 files, ~1,500–2,000 lines):
+
+| | Hybrid, one final audit | Hybrid, review per batch | Claude only |
+| --- | --- | --- | --- |
+| Claude cost | $2.70 | $6.13 | $5.07 |
+| Machine time | 37 min | ~70 min | **15 min** |
+| Verified high issues left | 0 | 2 | **0** |
+| Verified medium issues left | 2–3, incl. a regression to existing patient behaviour | 2 | 2 |
+
+**Small, well-specified tasks** (a 7-file refactor; an ESLint rule plus tests):
+
+| | Hybrid | Claude only | Gemini only |
+| --- | --- | --- | --- |
+| Claude cost | $0.90–1.73 | $0.60–0.78 | **$0** |
+| Result | correct | correct, best tests | correct, thinner tests |
+
+The reasons:
+
+1. **What costs Claude is loading context, not writing code.** About 70–97% of every call's cost is reading the repo into the session. The hybrid still makes Claude explore the repo to plan, and again to review. It only removes the cheap part, the code output. On small tasks, plan plus audit cost Claude 1.5–2.2× what Claude doing the whole task cost.
+2. **On vague features, the saving comes from cutting review, and that cuts quality.** The cheapest hybrid used about half of Claude-only's usage, but the code was worse and took 2.5× longer.
+3. **Adding review didn't buy the quality back.** Reviewing each batch, verifying every finding and confirming every fix cost more than Claude-only ($6.13 vs $5.07) and still left two high-severity bugs. Each batch looked fine on its own; the bugs sat where one batch relied on another.
+4. **Splitting judgement from implementation loses the judgement where it counts.** The planner doesn't write the code and the implementer doesn't have the judgement. In both comparisons Claude-only made the better calls on the hard parts: Android channel semantics, re-registering for push after a permission change, the iOS Time Sensitive entitlement.
+5. **Gemini's output varies a lot between runs, and review can't reliably catch it.** Two hybrid runs of the same task failed in different places. The audits also produced false positives (2 of 5 in one audit, including one marked high) and missed a known regression when a large diff was truncated.
+
+**What did work:**
+
+- **Gemini-only for small, well-specified tasks**: no Claude at all, and correct on both tasks.
+- **The orchestration around any agent**:
+  - an isolated git worktree, so your repo is never touched;
+  - a macOS sandbox wall for the agent;
+  - the project's own checks, with a fix loop;
+  - Claude stall diagnosis;
+  - `resume`, and a wait while the machine is overloaded;
+  - a final report.
+- **The plan checkpoint**: Claude lists open questions with recommended defaults before any code is written. This was the most useful single output, and it works just as well in front of Claude-only.
+
+**Recommendation:**
+
+- Vague or feature-sized work: Claude only (`run --solo`), ideally after a plan-and-questions checkpoint. About $5 per feature on Opus 5.5.
+- Small, well-defined jobs: Gemini only (`--size small`).
+- The hybrid (`--size large`) is worth using only when Claude quota is the hard limit and you will review the result yourself.
+
+**Caveats:** one run per setup, one repo, one feature task and two small tasks. The direction was the same in every comparison; the exact ratios are not reliable.
+
+Untested idea: reverse the roles, with Claude implementing and Gemini reviewing. Reviews would cost no Claude.
+
+---
+
+## Original README (v0.1.0)
+
+The design as built and tested. Everything below still works as described.
+
 Splits coding work between **Claude Code** and **Antigravity CLI** (Gemini), to save Claude usage. A deterministic Python orchestrator decides stage order, retries, budgets and when to stop.
 
 ```
@@ -15,7 +73,7 @@ large:            Claude plans (read-only, with web research) → pause: you rea
 
 **Which mode:** `large` for vague or feature-sized work: on a vague feature (docs/M5-benchmark.md) it used about half the Claude of Claude doing it alone. `small` for well-specified small jobs: it used no Claude on the M5 small tasks. A project's config can set `default_size`; NeuGo's example sets `large`.
 
-## Setup
+### Setup
 
 ```bash
 cd ~/Documents/Tool/ai-orchestrator
@@ -25,19 +83,20 @@ ln -s "$PWD/.venv/bin/ai-work" ~/.local/bin/ai-work   # optional: put ai-work on
 
 Requires `claude` (logged in) and `agy` (signed in once interactively) on PATH.
 
-## Use
+### Use
 
 ```bash
 cd ~/Documents/Work/NeuGo
 ai-work --config ~/Documents/Tool/ai-orchestrator/examples/neugo.ai-work.yaml run "Add X" [--size large] [--mock]
 ai-work approve [run-id] [--answers "1: ..., 2: ..." | --answers-file f.md]   # continue a paused large run
+ai-work resume [run-id]   # continue a halted run from the batch it stopped in
 ai-work status            # latest run
 ai-work list
 ```
 
 `--mock` runs the whole pipeline with scripted agents: no model calls, good for checking config and verification commands.
 
-## Where things go
+### Where things go
 
 Each run lives in `~/.ai-work/runs/<repo>/<run-id>/`:
 
@@ -55,7 +114,7 @@ Each run lives in `~/.ai-work/runs/<repo>/<run-id>/`:
 
 Agents never commit. To keep a run's changes, commit in the worktree and merge the branch.
 
-## Safety model
+### Safety model
 
 - Claude: `--allowedTools Read,Grep,Glob` plus `--disallowedTools` for every write/exec tool. `ANTHROPIC_API_KEY` is stripped so your logged-in seat is used.
 - Gemini (verified with live escape tests in M3):
@@ -68,7 +127,7 @@ Agents never commit. To keep a run's changes, commit in the worktree and merge t
 - Fix loop: failures go back to the same Gemini session. If an attempt leaves exactly the same failures (parsed from jest/tsc/eslint output, line numbers ignored), or attempts run out, Claude diagnoses read-only and either gives Gemini one guided fix or halts with "plan problem" / "unrelated failure".
 - Budgets: Claude calls per run, fix attempts per batch, plan revisions, `debug_escalation` on/off.
 
-## Status
+### Status
 
 - **M1 (done):** CLI, worktree isolation, state/event log, adapters + mocks, full mocked pipeline, tests.
 - **M2 (done):** first live run on NeuGo (7-file refactor, succeeded first try). Follow-ups shipped: quoted front matter + YAML repair, per-criterion audit step, per-call cost on resumed sessions.
