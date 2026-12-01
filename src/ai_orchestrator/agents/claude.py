@@ -22,6 +22,19 @@ ALLOWED_TOOLS = "Read,Grep,Glob"
 DISALLOWED_TOOLS = "Edit,Write,MultiEdit,NotebookEdit,Bash,WebFetch,WebSearch"
 WRITER_ALLOWED_TOOLS = "Read,Grep,Glob,Edit,Write,MultiEdit,Bash"
 WRITER_DISALLOWED_TOOLS = "NotebookEdit,WebFetch,WebSearch"
+WEB_TOOLS = ("WebSearch", "WebFetch")
+# Roles that research before deciding. The audit is left out: it judges the diff against the plan.
+RESEARCH_ROLES = ("plan", "plan_revision", "plan_answers", "debug")
+
+
+def _with_web(tools: str, web: bool, add: bool) -> str:
+    """Add the web tools to the allowed list, or drop them from the disallowed list, when web is on."""
+    items = [x for x in tools.split(",") if x not in WEB_TOOLS]
+    if web and add:
+        items += WEB_TOOLS
+    elif not web and not add:
+        items += WEB_TOOLS
+    return ",".join(items)
 # Where Claude Code keeps its own state (prefixes under $HOME), writable inside the wall.
 CLAUDE_STATE = [".claude", "Library/Keychains"]
 
@@ -35,12 +48,13 @@ class ClaudeCodeAgent:
 
     def build_cmd(self, req: AgentRequest) -> list[str]:
         write = self.can_write and not req.read_only
+        web = self.cfg.web_research and (write or req.role.startswith(RESEARCH_ROLES))
         # Prompt goes directly after -p, before the variadic tool-list flags.
         cmd = [
             self.cfg.binary, "-p", req.prompt,
             "--output-format", "json",
-            "--allowedTools", WRITER_ALLOWED_TOOLS if write else ALLOWED_TOOLS,
-            "--disallowedTools", WRITER_DISALLOWED_TOOLS if write else DISALLOWED_TOOLS,
+            "--allowedTools", _with_web(WRITER_ALLOWED_TOOLS if write else ALLOWED_TOOLS, web, add=True),
+            "--disallowedTools", _with_web(WRITER_DISALLOWED_TOOLS if write else DISALLOWED_TOOLS, web, add=False),
         ]
         if write:
             cmd += ["--permission-mode", "acceptEdits"]

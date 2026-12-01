@@ -191,7 +191,7 @@ def test_dirty_user_changes_preserved(cfg, repo):
 
 def test_cli_mock_run_status_list(cfg, repo, tmp_path, capsys):
     conf = tmp_path / "conf.yaml"
-    conf.write_text(f"runs_root: {cfg.runs_root}\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n")
+    conf.write_text(f"runs_root: {cfg.runs_root}\nplan_approval: never\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n")
     assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock"]) == 0
     assert main(["--repo", str(repo), "--config", str(conf), "status"]) == 0
     assert "succeeded" in capsys.readouterr().out
@@ -298,7 +298,7 @@ def test_stale_plan_session_audits_fresh(cfg, repo):
 
 def test_cli_default_size_comes_from_config(cfg, repo, tmp_path, capsys):
     conf = tmp_path / "conf.yaml"
-    base = f"runs_root: {cfg.runs_root}\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n"
+    base = f"runs_root: {cfg.runs_root}\nplan_approval: never\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n"
     conf.write_text(base)
     assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock"]) == 0
     assert "(small)" in capsys.readouterr().out, "Gemini-only is the default mode"

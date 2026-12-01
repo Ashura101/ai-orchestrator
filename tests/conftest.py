@@ -27,4 +27,5 @@ def cfg(tmp_path: Path) -> Config:
     return Config(
         runs_root=str(tmp_path / "runs"),
         verification=[VerifyCmd(name="mockfile", run=f"test -f {MOCK_FILE}")],
+        plan_approval="never",  # most tests run straight through; test_approval.py covers the pause
     )

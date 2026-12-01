@@ -31,6 +31,9 @@ class ClaudeCfg(BaseModel):
     # "plan": run the audit by resuming the planner's session, so the repo context it already
     # loaded is a cheap cache read instead of a fresh load. "fresh": a new, independent session.
     audit_session: Literal["fresh", "plan"] = "plan"
+    # Let the planner, the debugger and the Claude-only baseline use WebSearch/WebFetch (read-only) to
+    # check current library, SDK and tooling facts instead of relying on training data.
+    web_research: bool = True
     # Resume only if the plan finished this recently; after the prompt cache expires a resume
     # reloads the planner's whole (larger) context and costs more than a fresh session.
     audit_resume_max_age_s: int = 3000
@@ -84,6 +87,9 @@ class Config(BaseModel):
     # Mode when `run` gets no --size. "small" (Gemini implements, Claude only diagnoses stalls) spent
     # no Claude on both M5 tasks; "large" (Claude plan + audit) cost ~1.5x Claude doing it alone.
     default_size: Literal["small", "large"] = "small"
+    # "always": a large run stops after the plan until `ai-work approve` (optionally with answers to the
+    # plan's open questions). "never": go straight to implementation.
+    plan_approval: Literal["always", "never"] = "always"
     # A small task changing more files than this halts and should be re-run as large.
     small_max_files: int = 15
     audit_max_diff_chars: int = 80_000

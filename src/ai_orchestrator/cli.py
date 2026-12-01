@@ -34,21 +34,50 @@ def _keep_awake() -> None:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _agents(cfg, mock: bool, solo: bool):
+    if mock:
+        return mock_claude(), mock_gemini()
+    if solo:
+        # Benchmark baseline: Claude alone does the task in the implementer's slot.
+        return ClaudeCodeAgent(cfg.claude), ClaudeCodeAgent(cfg.claude, can_write=True)
+    return ClaudeCodeAgent(cfg.claude), AntigravityAgent(cfg.gemini)
+
+
+_OK = (Status.SUCCEEDED, Status.UNVERIFIED, Status.AWAITING_APPROVAL)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if not args.mock:
         _keep_awake()
     root = ws.repo_root(Path(args.repo))
     cfg = load_config(root, Path(args.config) if args.config else None)
     size = "solo" if args.solo else (args.size or cfg.default_size)
-    if args.mock:
-        claude, gemini = mock_claude(), mock_gemini()
-    elif args.solo:
-        # Benchmark baseline: Claude alone does the task in the implementer's slot.
-        claude, gemini = ClaudeCodeAgent(cfg.claude), ClaudeCodeAgent(cfg.claude, can_write=True)
-    else:
-        claude, gemini = ClaudeCodeAgent(cfg.claude), AntigravityAgent(cfg.gemini)
+    claude, gemini = _agents(cfg, args.mock, args.solo)
     state = Orchestrator(cfg, claude, gemini).run(root, args.task, size, base=args.base)
-    return 0 if state.status in (Status.SUCCEEDED, Status.UNVERIFIED) else 1
+    return 0 if state.status in _OK else 1
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    root = ws.repo_root(Path(args.repo))
+    cfg = load_config(root, Path(args.config) if args.config else None)
+    _, runs = _runs_for(Path(args.repo), Path(args.config) if args.config else None)
+    waiting = [p for p in runs if RunState.load(p).status is Status.AWAITING_APPROVAL]
+    path = next((p for p in runs if p.parent.name == args.run_id), None) if args.run_id else (waiting[-1] if waiting else None)
+    if path is None:
+        print(f"Run {args.run_id} not found." if args.run_id else "No run is waiting for approval.")
+        return 1
+    answers = args.answers
+    if args.answers_file:
+        answers = Path(args.answers_file).read_text()
+    if not args.mock:
+        _keep_awake()
+    claude, gemini = _agents(cfg, args.mock, RunState.load(path).size == "solo")
+    try:
+        state = Orchestrator(cfg, claude, gemini).approve(path, answers)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0 if state.status in _OK else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -105,6 +134,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="benchmark baseline: Claude alone does the whole task (edits + shell, sandboxed), same checks")
     run.add_argument("--base", help="commit to branch the worktree from (default: HEAD)")
     run.set_defaults(func=cmd_run)
+
+    approve = sub.add_parser("approve", help="continue a run paused after its plan (default: latest waiting run)")
+    approve.add_argument("run_id", nargs="?")
+    approve.add_argument("--answers", help="your answers to the plan's open questions, or change requests")
+    approve.add_argument("--answers-file", help="read the answers from a file")
+    approve.add_argument("--mock", action="store_true", help="use scripted agents (no model calls)")
+    approve.set_defaults(func=cmd_approve)
 
     status = sub.add_parser("status", help="show a run's state (default: latest)")
     status.add_argument("run_id", nargs="?")

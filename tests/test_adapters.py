@@ -20,7 +20,7 @@ def fake_cli(tmp_path: Path, name: str, script: str) -> str:
 
 def test_claude_cmd_is_read_only_and_resumes(tmp_path):
     agent = ClaudeCodeAgent(ClaudeCfg())
-    cmd = agent.build_cmd(AgentRequest("plan", "do it", tmp_path, session_id="s1", max_turns=7))
+    cmd = agent.build_cmd(AgentRequest("audit", "do it", tmp_path, session_id="s1", max_turns=7))
     assert cmd[:3] == ["claude", "-p", "do it"]
     assert "Read,Grep,Glob" in cmd and "--disallowedTools" in cmd
     assert "Edit" in cmd[cmd.index("--disallowedTools") + 1]
@@ -97,3 +97,16 @@ def test_claude_model_is_pinned_by_default(tmp_path):
     assert cmd[cmd.index("--model") + 1] == "claude-opus-5-5"
     unpinned = ClaudeCodeAgent(ClaudeCfg(model=None)).build_cmd(AgentRequest("plan", "p", tmp_path))
     assert "--model" not in unpinned
+
+
+def test_web_research_only_for_research_roles(tmp_path):
+    agent = ClaudeCodeAgent(ClaudeCfg())
+    allowed = lambda c: c[c.index("--allowedTools") + 1].split(",")  # noqa: E731
+    denied = lambda c: c[c.index("--disallowedTools") + 1].split(",")  # noqa: E731
+    plan = agent.build_cmd(AgentRequest("plan", "p", tmp_path, read_only=True))
+    assert {"WebSearch", "WebFetch"} <= set(allowed(plan)) and "WebFetch" not in denied(plan)
+    assert {"Edit", "Write", "Bash"} <= set(denied(plan)), "research never adds write or shell tools"
+    audit = agent.build_cmd(AgentRequest("audit", "p", tmp_path, read_only=True))
+    assert "WebFetch" not in allowed(audit) and "WebFetch" in denied(audit)
+    off = ClaudeCodeAgent(ClaudeCfg(web_research=False)).build_cmd(AgentRequest("plan", "p", tmp_path, read_only=True))
+    assert "WebFetch" not in allowed(off) and "WebFetch" in denied(off)

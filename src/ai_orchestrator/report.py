@@ -12,6 +12,7 @@ from .verification import CheckResult, results_md
 _HEADLINE = {
     Status.SUCCEEDED: "Succeeded: all required checks passed",
     Status.UNVERIFIED: "Finished UNVERIFIED: no verification commands are configured",
+    Status.AWAITING_APPROVAL: "Paused: the plan is waiting for your review",
     Status.HALTED: "Halted: needs your decision",
     Status.FAILED: "Failed: orchestrator error",
     Status.RUNNING: "Incomplete",

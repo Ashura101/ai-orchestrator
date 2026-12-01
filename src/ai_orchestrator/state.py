@@ -32,6 +32,7 @@ class Status(str, Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     UNVERIFIED = "unverified"  # finished, but no verification commands are configured
+    AWAITING_APPROVAL = "awaiting_approval"  # plan written; waiting for `ai-work approve`
     HALTED = "halted"  # stopped deliberately by a policy or budget; needs a human
     FAILED = "failed"  # internal orchestrator error
 
@@ -68,6 +69,7 @@ class RunState(BaseModel):
     findings: dict[str, int] = Field(default_factory=dict)
     remediated: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    answers: str | None = None  # the user's reply to the plan's open questions, if any
     calls: list[AgentCall] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)
     updated_at: str = Field(default_factory=now)

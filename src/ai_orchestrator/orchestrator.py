@@ -66,9 +66,50 @@ class Orchestrator:
         if size not in ("small", "large", "solo"):
             raise ValueError("size must be 'small', 'large' or 'solo'")
         self._init(repo, task, size, base)
+        return self._execute(Stage.PLAN)
+
+    def approve(self, state_path: Path, answers: str | None = None) -> RunState:
+        """Continue a run paused after its plan. answers: the user's reply to the plan's open questions
+        (or any change requests); Claude revises the plan with them first. Edits made directly to
+        FEATURE_PLAN.md are honoured as well."""
+        self.state = RunState.load(state_path)
+        if self.state.status is not Status.AWAITING_APPROVAL:
+            raise ValueError(f"run {self.state.run_id} is {self.state.status.value}, not awaiting approval")
+        self.root = Path(self.state.repo)
+        self.events = EventLog(Path(self.state.run_dir) / "events.jsonl")
+        self.state.status = Status.RUNNING
+        self.state.answers = answers or None
+        self.events.emit("plan_approved", answers=bool(answers))
+        self.log(f"Run {self.state.run_id}  ({self.state.size}): plan approved" + (" with answers" if answers else ""))
+        plan_file = Path(self.state.run_dir) / "FEATURE_PLAN.md"
         try:
-            self._stage(Stage.PLAN)
-            self.plan = self._make_plan()
+            try:
+                plan = parse_plan(plan_file.read_text())
+            except PlanError as e:
+                raise Halt(f"FEATURE_PLAN.md no longer parses after editing: {e}") from e
+            if answers:
+                session = next((c.session_id for c in reversed(self.state.calls)
+                                if c.agent == "claude" and c.role.startswith("plan") and c.session_id), None)
+                res = self._call(self.claude, "plan_answers", _prompt("plan_answers", plan=plan.raw, answers=answers),
+                                 session_id=session, max_turns=self.cfg.claude.max_turns.plan, read_only=True)
+                plan = self._validated_plan(res)
+            self._save_plan(plan)
+        except Halt as h:
+            self._halted(h)
+            self._finish()
+            return self.state
+        return self._execute(Stage.IMPLEMENT)
+
+    def _execute(self, start: Stage) -> RunState:
+        size = self.state.size
+        try:
+            if start is Stage.PLAN:
+                self._stage(Stage.PLAN)
+                self.plan = self._make_plan()
+                if size == "large" and self.cfg.plan_approval == "always":
+                    self.state.status = Status.AWAITING_APPROVAL
+                    self.events.emit("awaiting_approval")
+                    return self.state
             self._stage(Stage.IMPLEMENT)
             self._implement()
             if size == "large":
@@ -80,10 +121,7 @@ class Orchestrator:
             self._final_verify()
             self._stage(Stage.DONE)
         except Halt as h:
-            self.state.status = Status.HALTED
-            self.state.halt_reason = str(h)
-            self.events.emit("halted", reason=str(h))
-            self.log(f"HALTED: {h}")
+            self._halted(h)
         except Exception as e:
             self.state.status = Status.FAILED
             self.state.halt_reason = f"internal error: {e!r}"
@@ -94,6 +132,12 @@ class Orchestrator:
         return self.state
 
     # ------------------------------------------------------------ plumbing
+
+    def _halted(self, h: Halt) -> None:
+        self.state.status = Status.HALTED
+        self.state.halt_reason = str(h)
+        self.events.emit("halted", reason=str(h))
+        self.log(f"HALTED: {h}")
 
     def _init(self, repo: Path, task: str, size: str, base_rev: str | None = None) -> None:
         root = ws.repo_root(repo)
@@ -308,23 +352,31 @@ class Orchestrator:
         else:
             res = self._call(self.claude, "plan", _prompt("architect", task=self.state.task),
                              max_turns=self.cfg.claude.max_turns.plan, read_only=True)
-            for revision in range(self.cfg.budgets.max_plan_revisions + 1):
-                try:
-                    plan = parse_plan(res.text)
-                    break
-                except PlanError as e:
-                    if revision == self.cfg.budgets.max_plan_revisions:
-                        raise Halt(f"plan failed validation: {e}") from e
-                    self.events.emit("plan_invalid", error=str(e))
-                    res = self._call(
-                        self.claude, "plan_revision",
-                        f"Your plan failed validation:\n{e}\n\nReply with the corrected, complete plan document only.",
-                        session_id=res.session_id, max_turns=5, read_only=True)
-            self.log(f"  plan: {len(plan.meta.batches)} batch(es), {len(plan.meta.files)} file pattern(s)")
+            plan = self._validated_plan(res)
+        self._save_plan(plan)
+        return plan
+
+    def _validated_plan(self, res: AgentResult) -> Plan:
+        for revision in range(self.cfg.budgets.max_plan_revisions + 1):
+            try:
+                plan = parse_plan(res.text)
+                break
+            except PlanError as e:
+                if revision == self.cfg.budgets.max_plan_revisions:
+                    raise Halt(f"plan failed validation: {e}") from e
+                self.events.emit("plan_invalid", error=str(e))
+                res = self._call(
+                    self.claude, "plan_revision",
+                    f"Your plan failed validation:\n{e}\n\nReply with the corrected, complete plan document only.",
+                    session_id=res.session_id, max_turns=5, read_only=True)
+        self.log(f"  plan: {len(plan.meta.batches)} batch(es), {len(plan.meta.files)} file pattern(s)")
+        return plan
+
+    def _save_plan(self, plan: Plan) -> None:
+        self.plan = plan
         (Path(self.state.run_dir) / "FEATURE_PLAN.md").write_text(plan.raw + "\n")
         self.state.batches = {b.id: "pending" for b in plan.meta.batches}
         self.state.save()
-        return plan
 
     def _implement(self) -> None:
         assert self.plan is not None
@@ -396,7 +448,7 @@ class Orchestrator:
         """The planner's session id, if config asks to audit in it and its prompt cache is likely still warm."""
         if self.cfg.claude.audit_session != "plan":
             return None
-        plans = [c for c in self.state.calls if c.agent == "claude" and c.role in ("plan", "plan_revision")
+        plans = [c for c in self.state.calls if c.agent == "claude" and c.role in ("plan", "plan_revision", "plan_answers")
                  and c.ok and c.session_id]
         if not plans:
             return None
@@ -447,5 +499,14 @@ class Orchestrator:
             changed = []
         path = write_final_report(self.state, self.plan, self.audit, self.checks, changed)
         self.state.save()
+        if self.state.status is Status.AWAITING_APPROVAL:
+            plan_file = Path(self.state.run_dir) / "FEATURE_PLAN.md"
+            self.log(f"Plan ready for review: {plan_file}")
+            self.log("  Read it (see 'Open questions' at the end), then continue with one of:")
+            self.log(f"    ai-work approve {self.state.run_id}")
+            self.log(f"    ai-work approve {self.state.run_id} --answers \"1: ..., 2: ...\"")
+            self.log(f"    ai-work approve {self.state.run_id} --answers-file answers.md")
+            self.log("  You can also edit FEATURE_PLAN.md before approving.")
+            return
         self.events.emit("run_finished", status=self.state.status.value)
         self.log(f"Done: {self.state.status.value}. Report: {path}")
