@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .audit import SEVERITY_ORDER, AuditReport
+from .audit import SEVERITY_ORDER
 from .plan import Plan
 from .state import RunState, Status
 from .verification import CheckResult, results_md
@@ -51,7 +51,6 @@ def _usage_table(state: RunState) -> str:
 def write_final_report(
     state: RunState,
     plan: Plan | None,
-    audit: AuditReport | None,
     checks: list[CheckResult],
     changed: list[str],
 ) -> Path:
@@ -88,20 +87,27 @@ def write_final_report(
     lines += ["", "## Verification (last orchestrator run)", "", results_md(checks)]
     if checks:
         lines += ["", "Output of every check run: `checks/` in the run folder."]
-    lines += ["", "## Audit", ""]
-    if audit is None:
-        lines.append("Not run (small task)." if state.size == "small" else "Not run (the run stopped before the audit).")
+    lines += ["", "## Review", ""]
+    if not state.reviews:
+        lines.append("Not run (small task)." if state.size in ("small", "solo") else "Not run (the run stopped before a review).")
     else:
-        counts = audit.counts()
-        lines.append(audit.summary)
+        log = state.finding_log
+        lines.append(f"Reviews: {', '.join(state.reviews)}. " + (
+            f"{len(log)} finding(s): {sum(r.status == 'fixed' for r in log)} fixed, "
+            f"{sum(r.status == 'open' for r in log)} open, {sum(r.status == 'rejected' for r in log)} rejected as wrong, "
+            f"{sum(r.status == 'not_sent' for r in log)} not sent for fixing (severity below the remediation bar)."
+            if log else "No findings."))
+        if log:
+            lines += ["", "| ID | Severity | Location | Issue | Verified | Status |", "| --- | --- | --- | --- | --- | --- |"]
+            for r in sorted(log, key=lambda r: (SEVERITY_ORDER.index(r.severity), r.id)):
+                issue = r.issue.replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| {r.id} | {r.severity} | `{r.location}` | {issue} | {r.verdict} | **{r.status}** |")
+            open_ = [r for r in log if r.status == "open"]
+            if open_:
+                lines += ["", "Still open (not fixed after the last round):"]
+                lines += [f"- {r.id}: {r.fix_evidence}" for r in open_]
         lines.append("")
-        lines.append(", ".join(f"{counts[s]} {s}" for s in SEVERITY_ORDER))
-        if audit.findings:
-            lines += ["", "| ID | Severity | Location | Issue | Remediated |", "| --- | --- | --- | --- | --- |"]
-            for f in sorted(audit.findings, key=lambda f: SEVERITY_ORDER.index(f.severity)):
-                lines.append(f"| {f.id} | {f.severity} | `{f.location}` | {f.issue} | {'yes' if f.id in state.remediated else 'no'} |")
-        lines.append("")
-        lines.append("Full details: `AUDIT_REPORT.md` in the run folder.")
+        lines.append("Full details: `AUDIT_REPORT.md` in the run folder; every agent call: `agents/`.")
     lines += ["", "## Agent usage", "", _usage_table(state)]
     lines += [
         "",

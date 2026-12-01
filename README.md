@@ -6,12 +6,14 @@ Splits coding work between **Claude Code** and **Antigravity CLI** (Gemini), to 
 small (default):  Gemini implements → verify (Gemini fixes, ≤3 tries; if stuck, Claude diagnoses read-only
                   and Gemini applies its fix once) → FINAL_REPORT.md
                   (halts if it changes more than small_max_files files or touches sensitive paths)
-large:            Claude plan → Gemini implements each batch → verify/fix as above
-                  → Claude audit (in the planner's session) → Gemini fixes critical/high findings
-                  → final verify → FINAL_REPORT.md
+large:            Claude plans (read-only, with web research) → pause: you read FEATURE_PLAN.md and answer
+                  its open questions (`ai-work approve`) → for each batch: Gemini implements → verify/fix
+                  → Claude reviews that batch's diff → Claude re-checks each finding and drops false ones
+                  → Gemini fixes confirmed critical/high/medium findings → Claude confirms each fix
+                  (≤2 rounds; an unfixed critical/high halts) → final verify → FINAL_REPORT.md
 ```
 
-**Which mode:** use `small` for well-specified tasks. In the M5 benchmark it spent no Claude on either task and got both right. `large` costs Claude about 1.5× what Claude doing the task alone would, so keep it for ambiguous, cross-cutting or sensitive work. See `docs/M5-benchmark.md`.
+**Which mode:** `large` for vague or feature-sized work: on a vague feature (docs/M5-benchmark.md) it used about half the Claude of Claude doing it alone. `small` for well-specified small jobs: it used no Claude on the M5 small tasks. A project's config can set `default_size`; NeuGo's example sets `large`.
 
 ## Setup
 
@@ -28,6 +30,7 @@ Requires `claude` (logged in) and `agy` (signed in once interactively) on PATH.
 ```bash
 cd ~/Documents/Work/NeuGo
 ai-work --config ~/Documents/Tool/ai-orchestrator/examples/neugo.ai-work.yaml run "Add X" [--size large] [--mock]
+ai-work approve [run-id] [--answers "1: ..., 2: ..." | --answers-file f.md]   # continue a paused large run
 ai-work status            # latest run
 ai-work list
 ```
@@ -72,6 +75,6 @@ Agents never commit. To keep a run's changes, commit in the worktree and merge t
 - **M3 (done):** agy containment (sandbox-exec + deny rules + repo fingerprint), failure signatures from check output (no JUnit setup needed), Claude debug escalation with a guided fix (verified live: forced stall, Claude found the planted bug plus one more, Gemini applied the fix, $0.28).
 - **M5 (done, see `docs/M5-benchmark.md`):** `run --solo` runs a Claude-only baseline (Claude does the whole task with edit + shell tools, inside the same write wall; same checks and fix loop, no plan/audit/escalation). `--base <rev>` reruns a task from the commit an earlier run started on.
 - **After M5:** `small` is the default mode (`default_size` in config), with `small_max_files: 15`. The audit resumes the planner's session (`claude.audit_session: plan`, 50–85% cheaper audits). Claude is pinned to Opus 5.5 (`claude.model`).
-- **M4:** per-finding remediation confirmation.
+- **M4 (done):** per-batch review; each finding is verified before remediation (false ones are rejected with evidence), medium findings are remediated too, and Claude confirms every fix (≤2 rounds; an unfixed critical/high halts the run). `FINAL_REPORT.md` lists every finding with its verdict and status. `audit_mode: final` keeps a single end-of-run review.
 
 Run tests: `.venv/bin/pytest -q`

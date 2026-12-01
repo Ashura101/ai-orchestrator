@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,3 +84,24 @@ def diff(worktree: Path, base: str, exclude: list[str] | None = None) -> str:
     exclude = exclude or []
     _track_untracked(worktree, exclude)
     return git(worktree, "diff", base, *_pathspec(exclude))
+
+
+def snapshot(worktree: Path, exclude: list[str] | None = None) -> str:
+    """A git tree object of the worktree as it is now, tracked and untracked files alike, written
+    through a throwaway index so the worktree's real index is untouched. Used to diff one batch."""
+    exclude = exclude or []
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        for args in (["read-tree", "HEAD"], ["add", "-A", *_pathspec(exclude)]):
+            subprocess.run(["git", *args], cwd=worktree, env=env, check=True, capture_output=True, text=True)
+        out = subprocess.run(["git", "write-tree"], cwd=worktree, env=env, check=True, capture_output=True, text=True)
+        return out.stdout.strip()
+
+
+def diff_between(worktree: Path, a: str, b: str, exclude: list[str] | None = None) -> str:
+    return git(worktree, "diff", a, b, *_pathspec(exclude or []))
+
+
+def changed_between(worktree: Path, a: str, b: str, exclude: list[str] | None = None) -> list[str]:
+    out = git(worktree, "diff", "--name-only", a, b, *_pathspec(exclude or []))
+    return sorted({line for line in out.splitlines() if line})

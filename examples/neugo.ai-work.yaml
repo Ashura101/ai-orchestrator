@@ -2,6 +2,10 @@
 # Use with:  ai-work --repo ~/Documents/Work/NeuGo --config examples/neugo.ai-work.yaml run "..."
 # or copy it to NeuGo/.ai-work.yaml.
 
+# Most NeuGo work is vague, feature-sized tasks: Claude plans (with a checkpoint for your answers)
+# and reviews each batch; Gemini implements. Use --size small for well-defined small jobs.
+default_size: large
+
 claude:
   max_turns: {plan: 30, audit: 30}
 
@@ -47,5 +51,5 @@ sensitive_paths:
   - package-lock.json
 
 budgets:
-  max_claude_calls: 6
+  max_claude_calls: 30   # plan + up to 3 short review calls per batch
   max_attempts_per_batch: 3

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -62,6 +63,11 @@ def mock_claude(plan: str = MOCK_PLAN, audit: str | None = None, diagnosis: str 
     diagnosis_text = diagnosis if diagnosis is not None else mock_diagnosis()
 
     def handler(req: AgentRequest) -> str:
+        ids = re.findall(r"^\[(\S+)\] [A-Z]+ at ", req.prompt, re.M)
+        if req.role.startswith("audit_verify"):
+            return json.dumps({"verdicts": [{"id": i, "verdict": "confirmed", "evidence": "mock"} for i in ids]})
+        if req.role.startswith("audit_confirm"):
+            return json.dumps({"checks": [{"id": i, "status": "fixed", "evidence": "mock"} for i in ids]})
         if req.role.startswith("audit"):
             return audit_text
         if req.role.startswith("debug"):

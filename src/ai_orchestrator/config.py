@@ -63,12 +63,15 @@ class VerifyCmd(BaseModel):
 
 
 class Budgets(BaseModel):
-    max_claude_calls: int = 6
+    # Per-batch review makes 1-3 short Claude calls per batch (audit, verify, confirm fixes).
+    max_claude_calls: int = 30
     max_attempts_per_batch: int = 3
     # When the fix loop is stuck (same failures twice, or attempts used up), ask Claude
     # to diagnose (read-only), then give Gemini one guided attempt before halting.
     debug_escalation: bool = True
     max_plan_revisions: int = 1
+    # Gemini fix rounds per review; each round ends with Claude confirming every finding sent.
+    max_remediation_rounds: int = 2
 
 
 class Config(BaseModel):
@@ -83,7 +86,16 @@ class Config(BaseModel):
     # Globs. Small tasks touching these halt; large tasks flag them to the auditor.
     sensitive_paths: list[str] = Field(default_factory=list)
     budgets: Budgets = Field(default_factory=Budgets)
-    remediate_severities: list[str] = Field(default_factory=lambda: ["critical", "high"])
+    # Confirmed findings at these severities go to Gemini to fix (costs no Claude except the confirmation).
+    remediate_severities: list[str] = Field(default_factory=lambda: ["critical", "high", "medium"])
+    # Confirmed findings at these severities that are still unfixed after the last round halt the run;
+    # others are listed as open in the report.
+    halt_unfixed_severities: list[str] = Field(default_factory=lambda: ["critical", "high"])
+    # "per_batch": Claude reviews each batch's own diff right after it passes its checks, in one resumed
+    # session, so every review sees its whole diff. "final": one review of the whole change at the end.
+    audit_mode: Literal["per_batch", "final"] = "per_batch"
+    # Before remediation, Claude tries to disprove each finding against the code and library sources.
+    verify_findings: bool = True
     # Mode when `run` gets no --size. "small" (Gemini implements, Claude only diagnoses stalls) spent
     # no Claude on both M5 tasks; "large" (Claude plan + audit) cost ~1.5x Claude doing it alone.
     default_size: Literal["small", "large"] = "small"

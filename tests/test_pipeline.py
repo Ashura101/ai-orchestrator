@@ -135,18 +135,26 @@ def test_fix_succeeds_on_second_attempt(cfg, repo):
     assert [r.role for r in gemini.requests] == ["implement", "fix"]
 
 
-def test_high_finding_is_remediated_medium_is_not(cfg, repo):
+def test_confirmed_high_and_medium_are_remediated_low_is_not(cfg, repo):
     audit = mock_audit([
         {"id": "F1", "severity": "high", "location": "AI_WORK_MOCK.md:1", "issue": "bad",
          "failure_scenario": "breaks", "remediation": "fix it"},
         {"id": "F2", "severity": "medium", "location": "AI_WORK_MOCK.md:1", "issue": "meh",
          "failure_scenario": "rare", "remediation": "later"},
+        {"id": "F3", "severity": "low", "location": "AI_WORK_MOCK.md:1", "issue": "nit",
+         "failure_scenario": "cosmetic", "remediation": "whenever"},
     ])
-    state, _, gemini = run(cfg, repo, claude=mock_claude(audit=audit))
+    state, claude, gemini = run(cfg, repo, claude=mock_claude(audit=audit))
     assert state.status is Status.SUCCEEDED
+    assert [c.role for c in state.calls] == ["plan", "implement", "audit", "audit_verify", "remediate", "audit_confirm"]
     assert [r.role for r in gemini.requests] == ["implement", "remediate"]
-    assert "[F1]" in gemini.requests[1].prompt and "[F2]" not in gemini.requests[1].prompt
-    assert state.remediated == ["F1"]
+    sent = gemini.requests[1].prompt
+    assert "[b1-F1]" in sent and "[b1-F2]" in sent and "[b1-F3]" not in sent
+    assert state.remediated == ["b1-F1", "b1-F2"]
+    assert {r.id: r.status for r in state.finding_log} == {"b1-F1": "fixed", "b1-F2": "fixed", "b1-F3": "not_sent"}
+    sessions = {c.role: c.session_id for c in state.calls if c.agent == "claude"}
+    assert claude.requests[-1].session_id == sessions["audit"], "verify and confirm run in the audit's session"
+    assert "| b1-F1 | high |" in (Path(state.run_dir) / "FINAL_REPORT.md").read_text()
 
 
 def test_plan_conflict_halts(cfg, repo):

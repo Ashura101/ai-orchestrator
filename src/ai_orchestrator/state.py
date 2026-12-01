@@ -9,6 +9,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .audit import FindingRecord
+
 from pydantic import BaseModel, Field
 
 SCHEMA_VERSION = 1
@@ -70,6 +72,8 @@ class RunState(BaseModel):
     remediated: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     answers: str | None = None  # the user's reply to the plan's open questions, if any
+    reviews: list[str] = Field(default_factory=list)  # reviews done: batch ids, or "final"
+    finding_log: list[FindingRecord] = Field(default_factory=list)
     calls: list[AgentCall] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)
     updated_at: str = Field(default_factory=now)

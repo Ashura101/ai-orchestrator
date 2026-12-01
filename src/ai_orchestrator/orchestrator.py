@@ -20,7 +20,8 @@ from typing import Callable
 
 from . import workspace as ws
 from .agents.base import Agent, AgentRequest, AgentResult
-from .audit import AuditError, AuditReport, parse_audit, render_audit_md
+from .audit import (SEVERITY_ORDER, AuditError, AuditReport, Finding, FindingRecord, parse_audit, parse_fix_checks,
+                    parse_verdicts, render_audit_md)
 from .config import Config
 from .debug import DiagnosisError, parse_diagnosis
 from .plan import Plan, PlanError, matches_any, out_of_scope, parse_plan, small_task_plan
@@ -39,6 +40,12 @@ def _prompt(name: str, **values: str) -> str:
     return Template(text).substitute(**values)
 
 
+def _findings_md(findings: list[Finding]) -> str:
+    return "\n\n".join(
+        f"[{f.id}] {f.severity.upper()} at {f.location}\nIssue: {f.issue}\nFailure scenario: {f.failure_scenario}\n"
+        f"Remediation: {f.remediation}\nVerify by: {f.verification or 'n/a'}" for f in findings)
+
+
 def _slug(label: str) -> str:
     return label.replace(" ", "-")
 
@@ -54,7 +61,6 @@ class Orchestrator:
         self.gemini = gemini
         self.log = log
         self.plan: Plan | None = None
-        self.audit: AuditReport | None = None
         self.checks: list[CheckResult] = []
 
     # ------------------------------------------------------------------ run
@@ -112,11 +118,9 @@ class Orchestrator:
                     return self.state
             self._stage(Stage.IMPLEMENT)
             self._implement()
-            if size == "large":
+            if size == "large" and self.cfg.audit_mode == "final":
                 self._stage(Stage.AUDIT)
-                self.audit = self._run_audit()
-                self._stage(Stage.REMEDIATE)
-                self._remediate()
+                self._review("final", "the whole change", self.state.base_sha)
             self._stage(Stage.FINAL_VERIFY)
             self._final_verify()
             self._stage(Stage.DONE)
@@ -388,71 +392,193 @@ class Orchestrator:
             else:
                 prompt = _prompt("implementer", task=self.state.task, plan=self.plan.raw, batch_id=batch.id,
                                  batch_goal=batch.goal, batch_files=", ".join(batch.files), checks=self._checks_desc())
+            review = self.state.size == "large" and self.cfg.audit_mode == "per_batch"
+            before = ws.snapshot(self.wt, self.cfg.ignore_changes) if review else None
             res = self._call(self.gemini, "implement", prompt)
             self._check_conflict(res)
             try:
                 self._fix_loop(f"batch {batch.id}", batch.goal, res.session_id, res.text)
+                if before is not None:
+                    self._stage(Stage.AUDIT)
+                    self._review(batch.id, f"batch {batch.id} of {len(self.plan.meta.batches)}: {batch.goal}", before)
+                    self._stage(Stage.IMPLEMENT)
             except Halt:
                 self.state.batches[batch.id] = "failed"
                 raise
             self.state.batches[batch.id] = "done"
             self.state.save()
 
-    def _run_audit(self) -> AuditReport:
+    # -------------------------------------------------------------- review
+
+    def _review(self, review_id: str, scope: str, since: str) -> None:
+        """Audit the change since `since` (a commit or snapshot tree), verify each finding, have Gemini
+        fix the confirmed ones, and confirm each fix. Halts if a critical/high finding stays unfixed."""
         assert self.plan is not None
-        changed = self._changed()
-        diff = ws.diff(self.wt, self.state.base_sha, self.cfg.ignore_changes)
+        x = self.cfg.ignore_changes
+        after = ws.snapshot(self.wt, x)
+        diff = ws.diff_between(self.wt, since, after, x)
+        if not diff.strip():
+            self.log(f"  review {review_id}: no changes")
+            return
+        changed = ws.changed_between(self.wt, since, after, x)
         limit = self.cfg.audit_max_diff_chars
         if len(diff) > limit:
             diff = diff[:limit] + f"\n... [diff truncated at {limit} chars; read the changed files directly]"
         sensitive = [f for f in changed if matches_any(f, self.cfg.sensitive_paths)]
-        session = self._plan_session_for_audit()
+        session = self._review_session()
         if session:
             intro = (
-                "Change of role: you planned this task earlier in this session. Another model has now implemented "
-                "your plan, and you are reviewing its work. Judge the code, not your intentions: do not assume it "
-                "followed the plan. Files you read while planning may have changed since, so re-read any file "
-                "you rely on. You have read-only access to the repository in the current directory, which contains "
-                "the changes. Your plan above is the plan to check against.")
+                "Change of role: you planned this task earlier in this session, and may have reviewed earlier "
+                "parts of it. Another model has now implemented the next part, and you are reviewing its work. "
+                "Judge the code, not your intentions: do not assume it followed the plan. Files you read before "
+                "may have changed, so re-read any file you rely on. You have read-only access to the repository "
+                "in the current directory, which contains the changes. Your plan above is the plan to check against.")
         else:
             intro = (
                 "You are an independent code reviewer in an automated coding pipeline. Another model implemented "
                 "the change below. Do not trust that it is correct: verify against the code. You have read-only "
                 "access to the repository in the current directory, which contains the changes.\n\n"
                 f"Task:\n{self.state.task}\n\nPlan the implementation was meant to follow:\n{self.plan.raw}")
+        if review_id != "final":
+            intro += (f"\n\nReview scope: {scope}. The diff below covers only this part; earlier parts were "
+                      "reviewed already and later ones are still to come, so don't report what a later batch of "
+                      "the plan will add. Judge this part in the context of the whole repository.")
         prompt = _prompt("auditor", intro=intro, checks=results_md(self.checks),
-                         changed="\n".join(f"- {f}" for f in changed) or "(none)",
-                         sensitive=", ".join(sensitive) or "none", diff=diff)
+                         changed="\n".join(f"- {f}" for f in changed), sensitive=", ".join(sensitive) or "none",
+                         diff=diff)
         res = self._call(self.claude, "audit", prompt, session_id=session,
                          max_turns=self.cfg.claude.max_turns.audit, read_only=True)
+        report = self._parsed(res, parse_audit, "audit")
+        session = res.session_id or session
+        prefix = "" if review_id == "final" else f"{review_id}-"
+        details: dict[str, Finding] = {}
+        records: list[FindingRecord] = []
+        for f in report.findings:
+            f.id = prefix + f.id
+            details[f.id] = f
+            records.append(FindingRecord(id=f.id, review=review_id, severity=f.severity, location=f.location, issue=f.issue))
+        self._append_audit(review_id, scope, report)
+        self.state.reviews.append(review_id)
+        self.state.finding_log += records
+        self.state.save()
+        if records and self.cfg.verify_findings:
+            res = self._call(self.claude, "audit_verify", _prompt("audit_verify", findings=_findings_md(report.findings)),
+                             session_id=session, max_turns=self.cfg.claude.max_turns.audit, read_only=True)
+            verdicts = {v.id.removeprefix(prefix): v for v in self._parsed(res, parse_verdicts, "audit_verify").verdicts}
+            for r in records:
+                v = verdicts.get(r.id.removeprefix(prefix))
+                if v is None:
+                    continue  # no verdict: keep it, unverified
+                r.verdict, r.verify_evidence = v.verdict, v.evidence
+                if v.verdict == "rejected":
+                    r.status = "rejected"
+                elif v.severity:
+                    r.severity = details[r.id].severity = v.severity
+        to_fix = [r for r in records if r.status != "rejected" and r.severity in self.cfg.remediate_severities]
+        for r in records:
+            if r.status == "open" and r not in to_fix:
+                r.status = "not_sent"
+        self.state.save()
+        n_conf = sum(r.verdict == "confirmed" for r in records)
+        n_rej = sum(r.verdict == "rejected" for r in records)
+        self.log(f"  review {review_id}: {len(records)} finding(s)"
+                 + (f", {n_conf} confirmed, {n_rej} rejected" if self.cfg.verify_findings and records else "")
+                 + (f"; {len(to_fix)} to fix" if to_fix else ""))
+        for rnd in range(1, self.cfg.budgets.max_remediation_rounds + 1):
+            if not to_fix:
+                break
+            to_fix = self._remediation_round(review_id, rnd, to_fix, details, records, session)
+        unfixed = [r for r in records if r.status == "open"]
+        blocking = [r for r in unfixed if r.severity in self.cfg.halt_unfixed_severities]
+        self.state.remediated = [r.id for r in self.state.finding_log if r.status == "fixed"]
+        self.state.findings = {s: sum(1 for r in self.state.finding_log if r.severity == s and r.status != "rejected")
+                               for s in SEVERITY_ORDER}
+        self.state.save()
+        if blocking:
+            raise Halt(f"review {review_id}: {len(blocking)} critical/high finding(s) still unfixed after "
+                       f"{self.cfg.budgets.max_remediation_rounds} round(s): {', '.join(r.id for r in blocking)}")
+
+    def _remediation_round(self, review_id: str, rnd: int, to_fix: list[FindingRecord], details: dict[str, Finding],
+                           records: list[FindingRecord], session: str | None) -> list[FindingRecord]:
+        assert self.plan is not None
+        x = self.cfg.ignore_changes
+        text = "\n\n".join(_findings_md([details[r.id]]) + (f"\nPrevious attempt did not fix it: {r.fix_evidence}"
+                                                             if r.fix_evidence else "") for r in to_fix)
+        before = ws.snapshot(self.wt, x)
+        res = self._call(self.gemini, "remediate", _prompt("remediation", task=self.state.task, plan=self.plan.raw,
+                                                           findings=text, checks=self._checks_desc()))
+        self._fix_loop(f"remediation {review_id}", "Fix the review findings sent for remediation.", res.session_id, res.text)
+        for r in to_fix:
+            r.rounds = rnd
+        diff = ws.diff_between(self.wt, before, ws.snapshot(self.wt, x), x)
+        limit = self.cfg.audit_max_diff_chars
+        if len(diff) > limit:
+            diff = diff[:limit] + f"\n... [diff truncated at {limit} chars; read the changed files directly]"
+        res = self._call(self.claude, "audit_confirm",
+                         _prompt("audit_confirm", findings="\n\n".join(_findings_md([details[r.id]]) for r in to_fix),
+                                 reply=res.text.strip()[-4000:] or "(none)", diff=diff or "(no changes)"),
+                         session_id=session, max_turns=self.cfg.claude.max_turns.audit, read_only=True)
+        checks = self._parsed(res, parse_fix_checks, "audit_confirm")
+        status = {c.id: c for c in checks.checks}
+        still: list[FindingRecord] = []
+        for r in to_fix:
+            c = status.get(r.id)
+            if c is not None and c.status == "fixed":
+                r.status, r.fix_evidence = "fixed", c.evidence
+            else:
+                r.fix_evidence = c.evidence if c else "no confirmation returned"
+                still.append(r)
+        for i, f in enumerate(checks.new_findings, 1):
+            f.id = f"{review_id}-R{rnd}N{i}" if review_id != "final" else f"R{rnd}N{i}"
+            details[f.id] = f
+            r = FindingRecord(id=f.id, review=review_id, severity=f.severity, location=f.location, issue=f.issue,
+                              verdict="confirmed", verify_evidence="introduced by remediation (found while confirming fixes)")
+            if f.severity in self.cfg.remediate_severities:
+                still.append(r)
+            else:
+                r.status = "not_sent"
+            records.append(r)
+            self.state.finding_log.append(r)
+        fixed = sum(r.status == "fixed" for r in to_fix)
+        self.log(f"  review {review_id}: round {rnd}: {fixed}/{len(to_fix)} fixed"
+                 + (f", {len(checks.new_findings)} new" if checks.new_findings else ""))
+        self.state.save()
+        return still
+
+    def _parsed(self, res: AgentResult, parse, role: str):
         try:
-            report = parse_audit(res.text)
+            return parse(res.text)
         except AuditError as e:
-            self.events.emit("audit_invalid", error=str(e))
-            res = self._call(self.claude, "audit_reformat",
+            self.events.emit(f"{role}_invalid", error=str(e))
+            res = self._call(self.claude, f"{role}_reformat",
                              f"Your reply was not valid JSON for the required schema ({e}). Reply with the JSON object only.",
                              session_id=res.session_id, max_turns=3, read_only=True)
             try:
-                report = parse_audit(res.text)
+                return parse(res.text)
             except AuditError as e2:
-                raise Halt(f"audit output invalid after retry: {e2}") from e2
-        run_dir = Path(self.state.run_dir)
-        (run_dir / "AUDIT_REPORT.md").write_text(render_audit_md(report))
-        (run_dir / "audit.json").write_text(report.model_dump_json(indent=2))
-        self.state.findings = report.counts()
-        self.state.save()
-        self.log(f"  audit: {', '.join(f'{n} {s}' for s, n in report.counts().items())}")
-        return report
+                raise Halt(f"{role} output invalid after retry: {e2}") from e2
 
-    def _plan_session_for_audit(self) -> str | None:
-        """The planner's session id, if config asks to audit in it and its prompt cache is likely still warm."""
+    def _append_audit(self, review_id: str, scope: str, report: AuditReport) -> None:
+        run_dir = Path(self.state.run_dir)
+        md = run_dir / "AUDIT_REPORT.md"
+        body = render_audit_md(report).replace("# Audit report", f"## Review {review_id}: {scope}", 1)
+        body = body.replace("\n## ", "\n### ")
+        md.write_text((md.read_text() + "\n" if md.exists() else "# Audit report\n\n") + body + "\n")
+        log = run_dir / "audit.json"
+        data = json.loads(log.read_text()) if log.exists() else []
+        data.append({"review": review_id, "scope": scope, **report.model_dump()})
+        log.write_text(json.dumps(data, indent=2))
+
+    def _review_session(self) -> str | None:
+        """The Claude session to review in: the latest planning or review session, if config asks to
+        reuse it and its prompt cache is likely still warm. None starts a fresh session."""
         if self.cfg.claude.audit_session != "plan":
             return None
-        plans = [c for c in self.state.calls if c.agent == "claude" and c.role in ("plan", "plan_revision", "plan_answers")
-                 and c.ok and c.session_id]
-        if not plans:
+        calls = [c for c in self.state.calls if c.agent == "claude" and c.ok and c.session_id
+                 and (c.role.startswith("plan") or c.role.startswith("audit"))]
+        if not calls:
             return None
-        last = plans[-1]
+        last = calls[-1]
         try:
             ended = datetime.fromisoformat(last.started_at).timestamp() + (last.duration_s or 0)
         except (TypeError, ValueError):
@@ -460,27 +586,10 @@ class Orchestrator:
         age = time.time() - ended
         if age > self.cfg.claude.audit_resume_max_age_s:
             self.events.emit("audit_resume_skipped", age_s=round(age))
-            self.log(f"  plan session is {age / 60:.0f} min old; auditing in a fresh session")
+            self.log(f"  last Claude session is {age / 60:.0f} min old; reviewing in a fresh session")
             return None
         self.events.emit("audit_resume", session_id=last.session_id, age_s=round(age))
         return last.session_id
-
-    def _remediate(self) -> None:
-        assert self.audit is not None and self.plan is not None
-        blocking = [f for f in self.audit.findings if f.severity in self.cfg.remediate_severities]
-        if not blocking:
-            self.log("  nothing to remediate")
-            return
-        findings = "\n\n".join(
-            f"[{f.id}] {f.severity.upper()} at {f.location}\nIssue: {f.issue}\nFailure scenario: {f.failure_scenario}\n"
-            f"Remediation: {f.remediation}\nVerify by: {f.verification or 'n/a'}" for f in blocking)
-        prompt = _prompt("remediation", task=self.state.task, plan=self.plan.raw, findings=findings,
-                         checks=self._checks_desc())
-        res = self._call(self.gemini, "remediate", prompt)
-        self._fix_loop("remediation", "Fix the audit findings sent for remediation.", res.session_id, res.text)
-        # M1 records what was sent for remediation; M4 adds per-finding confirmation.
-        self.state.remediated = [f.id for f in blocking]
-        self.state.save()
 
     def _final_verify(self) -> None:
         self._scope_check()
@@ -497,7 +606,7 @@ class Orchestrator:
             changed = self._changed()
         except Exception:
             changed = []
-        path = write_final_report(self.state, self.plan, self.audit, self.checks, changed)
+        path = write_final_report(self.state, self.plan, self.checks, changed)
         self.state.save()
         if self.state.status is Status.AWAITING_APPROVAL:
             plan_file = Path(self.state.run_dir) / "FEATURE_PLAN.md"
