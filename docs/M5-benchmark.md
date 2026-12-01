@@ -91,3 +91,27 @@ Both runs succeeded. Findings:
 | Hybrid, fresh audit | $1.27 | $1.73 | 2.1–2.2× |
 
 When Gemini-only's fix loop stalls, Claude's diagnosis costs about $0.14 (M3 test, repriced).
+
+## Feature benchmark (2026-12-01): a vague task, all on Opus 5.5
+
+Task: "Implement notifications for providers." NeuGo at `0c268d5`. The hybrid (`--size large`, with the plan checkpoint and web research) paused after planning with 7 open questions. The user accepted every default. Claude-only (`--solo`) got the same task plus those 7 decisions written out, so it did not pay to discover them. One run each.
+
+| | Hybrid | Claude-only |
+| --- | --- | --- |
+| Outcome | pass (all 4 batches first try; audit 1 high + 2 medium; high remediated) | pass (first try) |
+| **Claude cost** | **$2.70** (plan $1.60, audit $1.10) | **$5.07** (81 turns, one session) |
+| Claude tokens | 26.7k out, 215k written, 2.2M read | 72.6k out, 189k written, 10.5M read |
+| Machine time | 37 min (3.5 plan + 34 after approval) | 15 min |
+| Change | 35 files, +1812/−140 | 35 files, +1532/−132 |
+| Native / dependency changes | none (RNFB 26 pin respected) | none |
+| Known issues left | 1 medium: patient Android channels changed from silent to sound on new installs (Notifee channels are silent without `sound`, and fixed once created) | none found at the audit's three points; handles iOS time-sensitive for the two breakthrough categories and documents the missing entitlement |
+
+Notes:
+
+- Claude-only's cost is 4× its exploration-only plan, as predicted: re-reading a growing context over 81 turns ($2.11) plus writing the code ($1.45 of output). The hybrid moved all of that to Gemini (about 135k output tokens across 5 calls).
+- The audit ran in a fresh session ($1.10) because the plan was 174 minutes old by then (review wait plus implementation), past the prompt cache. A warm resume would have cost about $0.30.
+- The hybrid's audit caught three real issues in Gemini's work, but `remediate_severities` defaults to critical/high, so the medium regression shipped. The high finding's fix also fixed one medium as a side effect.
+- Claude-only's quality was checked only at the audit's three points and by spot review, not with a full independent audit. The hybrid's result was fully audited.
+- A first Claude-only attempt was killed by `claude.timeout_s: 900` (one session doing a whole feature takes longer); its cost was not recorded. The rerun used 5400.
+
+**Verdict:** on a large, vague feature the hybrid cost about half of Claude-only in Claude usage ($2.70 vs $5.07), the reverse of the small-task result. Claude-only was 2.5× faster and, on this run, made fewer mistakes. To make the hybrid's quality match, remediate medium findings too (Gemini does that work, so it costs no Claude) and confirm the fixes (M4).
