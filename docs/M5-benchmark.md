@@ -115,3 +115,26 @@ Notes:
 - A first Claude-only attempt was killed by `claude.timeout_s: 900` (one session doing a whole feature takes longer); its cost was not recorded. The rerun used 5400.
 
 **Verdict:** on a large, vague feature the hybrid cost about half of Claude-only in Claude usage ($2.70 vs $5.07), the reverse of the small-task result. Claude-only was 2.5× faster and, on this run, made fewer mistakes. To make the hybrid's quality match, remediate medium findings too (Gemini does that work, so it costs no Claude) and confirm the fixes (M4).
+
+### Fair quality check: the same fresh audit on both final results
+
+Both final trees (the hybrid's after remediation) were audited by the standard auditor prompt in a fresh Opus 5.5 session, against the task and the 7 decisions only, with no plan, since Claude-only had none. Each cost about $1. Every finding was then checked by hand, including Notifee's compiled Android code: a channel with no `sound` gets `setSound(null, null)`, so it is silent.
+
+| Finding (as checked) | Hybrid | Claude-only |
+| --- | --- | --- |
+| Breaks existing behaviour: patient Android channels go from silent to sound on new installs | **yes (medium)**, missed by this audit, caught by the run's own audit | no |
+| Quiet-hours time zone never re-synced after the phone's zone changes | **yes (medium)** | no: syncs on start/foreground (see next row) |
+| Background zone sync shows an unprompted failure flash | n/a | **yes (medium)** |
+| iOS foreground provider push ignores Ring (no sound) | no | **yes (medium)** |
+| "Turn on notifications" does nothing in builds without a push provider | plausible (medium) | not flagged |
+| Provider already online at sign-in is never asked for permission | flagged (medium) | same behaviour, not flagged |
+| Ask happens even if Go online fails | — | low |
+| **False positives** | 2 of 5: "vibrate/silent channels still ring" (marked high) and "type→category mapping undocumented" | 0 of 3 |
+
+Result: both have about two real medium issues in the new feature. The hybrid's are worse in kind: it changed existing patient behaviour, and it lacks the zone re-sync. Claude-only is modestly better on quality.
+
+The audit itself is unreliable at this size. Both diffs were over `audit_max_diff_chars` (80k) and were truncated, which likely explains the missed regression. And 2 of the hybrid's 5 findings were wrong. Had the false "high" been remediated automatically, Gemini would have changed the alert channels for no reason. So:
+
+- audit per batch/milestone instead of one truncated diff at the end;
+- verify each finding before remediating it, and confirm each fix afterwards (M4);
+- then remediate medium findings too.
