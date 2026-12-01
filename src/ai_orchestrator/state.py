@@ -73,6 +73,7 @@ class RunState(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     answers: str | None = None  # the user's reply to the plan's open questions, if any
     reviews: list[str] = Field(default_factory=list)  # reviews done: batch ids, or "final"
+    batch_snapshots: dict[str, str] = Field(default_factory=dict)  # tree before each batch, for its review
     finding_log: list[FindingRecord] = Field(default_factory=list)
     calls: list[AgentCall] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)

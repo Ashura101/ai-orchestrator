@@ -57,6 +57,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if state.status in _OK else 1
 
 
+def cmd_resume(args: argparse.Namespace) -> int:
+    root = ws.repo_root(Path(args.repo))
+    cfg = load_config(root, Path(args.config) if args.config else None)
+    _, runs = _runs_for(Path(args.repo), Path(args.config) if args.config else None)
+    halted = [p for p in runs if RunState.load(p).status is Status.HALTED]
+    path = next((p for p in runs if p.parent.name == args.run_id), None) if args.run_id else (halted[-1] if halted else None)
+    if path is None:
+        print(f"Run {args.run_id} not found." if args.run_id else "No halted run to resume.")
+        return 1
+    if not args.mock:
+        _keep_awake()
+    claude, gemini = _agents(cfg, args.mock, RunState.load(path).size == "solo")
+    try:
+        state = Orchestrator(cfg, claude, gemini).resume(path)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0 if state.status in _OK else 1
+
+
 def cmd_approve(args: argparse.Namespace) -> int:
     root = ws.repo_root(Path(args.repo))
     cfg = load_config(root, Path(args.config) if args.config else None)
@@ -134,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
                      help="benchmark baseline: Claude alone does the whole task (edits + shell, sandboxed), same checks")
     run.add_argument("--base", help="commit to branch the worktree from (default: HEAD)")
     run.set_defaults(func=cmd_run)
+
+    resume = sub.add_parser("resume", help="continue a halted run from the batch it stopped in (default: latest halted run)")
+    resume.add_argument("run_id", nargs="?")
+    resume.add_argument("--mock", action="store_true", help="use scripted agents (no model calls)")
+    resume.set_defaults(func=cmd_resume)
 
     approve = sub.add_parser("approve", help="continue a run paused after its plan (default: latest waiting run)")
     approve.add_argument("run_id", nargs="?")

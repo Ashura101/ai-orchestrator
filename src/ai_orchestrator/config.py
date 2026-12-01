@@ -104,6 +104,11 @@ class Config(BaseModel):
     plan_approval: Literal["always", "never"] = "always"
     # A small task changing more files than this halts and should be re-run as large.
     small_max_files: int = 15
+    # Wait before running checks while the machine is overloaded (1-minute load average above this
+    # many times the core count), up to check_load_wait_s. Timing-sensitive tests (jest's 5 s limit)
+    # fail on a starved machine, e.g. during an Xcode build. 0 disables the wait.
+    check_load_limit: float = 1.5
+    check_load_wait_s: int = 1800
     audit_max_diff_chars: int = 80_000
     runs_root: str = "~/.ai-work/runs"
 

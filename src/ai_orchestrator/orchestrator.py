@@ -10,6 +10,7 @@ Pipeline (small):  implement (Gemini) + verify -> final verify -> report
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from datetime import datetime
@@ -60,6 +61,9 @@ class Orchestrator:
         self.claude = claude
         self.gemini = gemini
         self.log = log
+        self._loadavg = lambda: os.getloadavg()[0]
+        self._sleep = time.sleep
+        self._recheck_passed = False
         self.plan: Plan | None = None
         self.checks: list[CheckResult] = []
 
@@ -104,6 +108,24 @@ class Orchestrator:
             self._halted(h)
             self._finish()
             return self.state
+        return self._execute(Stage.IMPLEMENT)
+
+    def resume(self, state_path: Path) -> RunState:
+        """Continue a halted run after its plan: finished batches are kept, the halted batch starts again
+        from its checks (its code stays), then the run carries on as normal."""
+        self.state = RunState.load(state_path)
+        if self.state.status is not Status.HALTED:
+            raise ValueError(f"run {self.state.run_id} is {self.state.status.value}, not halted")
+        plan_file = Path(self.state.run_dir) / "FEATURE_PLAN.md"
+        if self.state.stage is Stage.PLAN or not plan_file.exists():
+            raise ValueError(f"run {self.state.run_id} halted before its plan was ready; start a new run")
+        self.root = Path(self.state.repo)
+        self.events = EventLog(Path(self.state.run_dir) / "events.jsonl")
+        self.plan = parse_plan(plan_file.read_text())
+        self.events.emit("resumed", after=self.state.halt_reason)
+        self.log(f"Run {self.state.run_id}  ({self.state.size}): resuming after: {self.state.halt_reason}")
+        self.state.status, self.state.halt_reason = Status.RUNNING, None
+        self.state.save()
         return self._execute(Stage.IMPLEMENT)
 
     def _execute(self, start: Stage) -> RunState:
@@ -234,7 +256,26 @@ class Orchestrator:
     def _changed(self) -> list[str]:
         return ws.changed_files(self.wt, self.state.base_sha, self.cfg.ignore_changes)
 
+    def _wait_for_quiet(self) -> None:
+        limit = self.cfg.check_load_limit * (os.cpu_count() or 1)
+        if self.cfg.check_load_limit <= 0 or self._loadavg() <= limit:
+            return
+        start, warned = time.monotonic(), False
+        while (load := self._loadavg()) > limit:
+            if time.monotonic() - start > self.cfg.check_load_wait_s:
+                msg = f"Checks ran on an overloaded machine (load {load:.0f} on {os.cpu_count()} cores); timing failures may not be real."
+                self.state.warnings.append(msg)
+                self.log(f"  WARNING: {msg}")
+                return
+            if not warned:
+                self.log(f"  machine busy (load {load:.0f} on {os.cpu_count()} cores); waiting before running checks")
+                self.events.emit("waiting_for_load", load=round(load, 1))
+                warned = True
+            self._sleep(30)
+        self.events.emit("load_ok", waited_s=round(time.monotonic() - start))
+
     def _verify(self, label: str) -> bool:
+        self._wait_for_quiet()
         self.checks = run_checks(self.cfg.verification, self.wt)
         self.state.verification = {r.name: r.status for r in self.checks}
         self.state.save()
@@ -291,7 +332,10 @@ class Orchestrator:
                        else f"{attempt} attempts did not fix them")
                 if stuck:
                     self.log("  no progress: same failures as the previous attempt")
+                self._recheck_passed = False
                 session_id = self._escalate(label, goal, why, sig, history, session_id)
+                if self._recheck_passed:
+                    return
                 self._scope_check()
                 if self._verify(f"{label} after diagnosis"):
                     return
@@ -341,6 +385,11 @@ class Orchestrator:
         if dx.verdict == "plan_problem":
             raise Halt(f"{label}: Claude diagnosed a problem in the plan: {dx.root_cause}")
         if dx.verdict == "unrelated":
+            # Often the environment (an overloaded machine, a flaky test): check once more before halting.
+            self.log("  re-running the checks once before halting")
+            if self._verify(f"{label} recheck"):
+                self._recheck_passed = True
+                return session_id
             raise Halt(f"{label}: the failure looks unrelated to this change: {dx.root_cause}")
         res = self._call(self.gemini, "guided_fix",
                          _prompt("guided_fix", root_cause=dx.root_cause, instructions=dx.instructions),
@@ -385,6 +434,9 @@ class Orchestrator:
     def _implement(self) -> None:
         assert self.plan is not None
         for batch in self.plan.meta.batches:
+            if self.state.batches.get(batch.id) == "done":
+                continue
+            resuming = self.state.batches.get(batch.id) == "failed"
             self.state.batches[batch.id] = "running"
             self.state.save()
             if self.state.size == "solo":
@@ -393,11 +445,21 @@ class Orchestrator:
                 prompt = _prompt("implementer", task=self.state.task, plan=self.plan.raw, batch_id=batch.id,
                                  batch_goal=batch.goal, batch_files=", ".join(batch.files), checks=self._checks_desc())
             review = self.state.size == "large" and self.cfg.audit_mode == "per_batch"
-            before = ws.snapshot(self.wt, self.cfg.ignore_changes) if review else None
-            res = self._call(self.gemini, "implement", prompt)
-            self._check_conflict(res)
+            before = None
+            if review:
+                before = self.state.batch_snapshots.get(batch.id) if resuming else None
+                before = before or (self.state.base_sha if resuming else ws.snapshot(self.wt, self.cfg.ignore_changes))
+                self.state.batch_snapshots[batch.id] = before
+            if resuming:
+                # The batch's code is already in the worktree: start again from its checks.
+                self.log(f"  resuming batch {batch.id}: re-running its checks")
+                session_id, reply = None, ""
+            else:
+                res = self._call(self.gemini, "implement", prompt)
+                self._check_conflict(res)
+                session_id, reply = res.session_id, res.text
             try:
-                self._fix_loop(f"batch {batch.id}", batch.goal, res.session_id, res.text)
+                self._fix_loop(f"batch {batch.id}", batch.goal, session_id, reply)
                 if before is not None:
                     self._stage(Stage.AUDIT)
                     self._review(batch.id, f"batch {batch.id} of {len(self.plan.meta.batches)}: {batch.goal}", before)
