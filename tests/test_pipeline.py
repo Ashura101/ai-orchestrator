@@ -234,6 +234,7 @@ def test_resumed_claude_cost_is_per_call(cfg, repo):
             res.usage = {"input": 1, "output": 1, "cost_usd": cost}
             return res
 
+    cfg.claude.audit_session = "fresh"  # the audit gets its own session (s2) here
     state, _, _ = run(cfg, repo, claude=SessionClaude("claude", lambda req: ""))
     assert state.status is Status.SUCCEEDED
     assert [c.usage["cost_usd"] for c in state.calls if c.agent == "claude"] == [1.0, 0.25, 0.5]
@@ -270,15 +271,15 @@ def test_base_option_branches_from_given_commit(cfg, repo):
     assert state.status is Status.SUCCEEDED
 
 
-def test_audit_is_fresh_session_by_default(cfg, repo):
+def test_audit_can_use_fresh_session(cfg, repo):
+    cfg.claude.audit_session = "fresh"
     _, claude, _ = run(cfg, repo)
     audit = next(r for r in claude.requests if r.role == "audit")
     assert audit.session_id is None
     assert "independent code reviewer" in audit.prompt and "Plan the implementation" in audit.prompt
 
 
-def test_audit_can_resume_plan_session(cfg, repo):
-    cfg.claude.audit_session = "plan"
+def test_audit_resumes_plan_session_by_default(cfg, repo):
     state, claude, _ = run(cfg, repo)
     assert state.status is Status.SUCCEEDED
     plan_session = next(c.session_id for c in state.calls if c.role == "plan")
@@ -289,8 +290,37 @@ def test_audit_can_resume_plan_session(cfg, repo):
 
 
 def test_stale_plan_session_audits_fresh(cfg, repo):
-    cfg.claude.audit_session = "plan"
     cfg.claude.audit_resume_max_age_s = -1
     _, claude, _ = run(cfg, repo)
     audit = next(r for r in claude.requests if r.role == "audit")
     assert audit.session_id is None and "independent code reviewer" in audit.prompt
+
+
+def test_cli_default_size_comes_from_config(cfg, repo, tmp_path, capsys):
+    conf = tmp_path / "conf.yaml"
+    base = f"runs_root: {cfg.runs_root}\nverification:\n  - name: mockfile\n    run: test -f {MOCK_FILE}\n"
+    conf.write_text(base)
+    assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock"]) == 0
+    assert "(small)" in capsys.readouterr().out, "Gemini-only is the default mode"
+    conf.write_text(base + "default_size: large\n")
+    assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock"]) == 0
+    assert "(large)" in capsys.readouterr().out
+    assert main(["--repo", str(repo), "--config", str(conf), "run", "Create the mock file", "--mock", "--size", "small"]) == 0
+    assert "(small)" in capsys.readouterr().out, "--size overrides the config"
+
+
+def test_resumed_audit_cost_is_its_own_share(cfg, repo):
+    """With the default resume, the audit's reported cost includes the plan's; record only the difference."""
+    from ai_orchestrator.agents.mock import MOCK_PLAN, MockAgent
+
+    class SessionClaude(MockAgent):
+        def run(self, req):
+            res = super().run(req)
+            res.session_id = "s1"
+            res.text, cost = (MOCK_PLAN, 0.65) if req.role == "plan" else (mock_audit(), 0.90)
+            res.usage = {"input": 1, "output": 1, "cost_usd": cost}
+            return res
+
+    state, claude, _ = run(cfg, repo, claude=SessionClaude("claude", lambda req: ""))
+    assert claude.requests[-1].session_id == "s1"
+    assert [c.usage["cost_usd"] for c in state.calls if c.agent == "claude"] == [0.65, 0.25]

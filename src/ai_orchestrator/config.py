@@ -30,7 +30,7 @@ class ClaudeCfg(BaseModel):
     strip_api_key: bool = True
     # "plan": run the audit by resuming the planner's session, so the repo context it already
     # loaded is a cheap cache read instead of a fresh load. "fresh": a new, independent session.
-    audit_session: Literal["fresh", "plan"] = "fresh"
+    audit_session: Literal["fresh", "plan"] = "plan"
     # Resume only if the plan finished this recently; after the prompt cache expires a resume
     # reloads the planner's whole (larger) context and costs more than a fresh session.
     audit_resume_max_age_s: int = 3000
@@ -81,8 +81,11 @@ class Config(BaseModel):
     sensitive_paths: list[str] = Field(default_factory=list)
     budgets: Budgets = Field(default_factory=Budgets)
     remediate_severities: list[str] = Field(default_factory=lambda: ["critical", "high"])
+    # Mode when `run` gets no --size. "small" (Gemini implements, Claude only diagnoses stalls) spent
+    # no Claude on both M5 tasks; "large" (Claude plan + audit) cost ~1.5x Claude doing it alone.
+    default_size: Literal["small", "large"] = "small"
     # A small task changing more files than this halts and should be re-run as large.
-    small_max_files: int = 5
+    small_max_files: int = 15
     audit_max_diff_chars: int = 80_000
     runs_root: str = "~/.ai-work/runs"
 

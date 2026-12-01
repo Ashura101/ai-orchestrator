@@ -78,3 +78,16 @@ Both runs succeeded. Findings:
 - **T2:** both audits raised the same single low finding (no automated test proves the lint rule fires or that the colour ban survives). The resumed audit did it in one turn, without opening any file, working from the diff and what it learned while planning. That is the trade-off: a resumed auditor is reviewing against its own plan, with its own memory of the code, so it is less independent and may skip re-reading. Nothing was missed here, but n=1.
 
 **Verdict:** auditing in the planner's session cuts the audit's cost by 50–85% and the hybrid's overhead over Claude-only from ~2.2× to ~1.5×. The hybrid still costs more than Claude-only on small tasks.
+
+## At Opus 5.5 prices (what runs use from now on)
+
+`claude.model` is now pinned to `claude-opus-5-5`. Its prices are exactly half of Fable 5.2's in every bucket, so every ratio above holds. The resumed-audit hybrid rows are real Opus runs; the other rows are Fable runs repriced from their token counts.
+
+| Mode | T1 | T2 | vs Claude-only |
+| --- | --- | --- | --- |
+| Gemini-only (now the default) | $0 | $0 | — |
+| Claude-only | $0.60 | $0.78 | 1× |
+| Hybrid, audit resumes planner session (now the default for `large`) | $0.90 | $1.17 | 1.5× |
+| Hybrid, fresh audit | $1.27 | $1.73 | 2.1–2.2× |
+
+When Gemini-only's fix loop stalls, Claude's diagnosis costs about $0.14 (M3 test, repriced).

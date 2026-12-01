@@ -39,7 +39,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         _keep_awake()
     root = ws.repo_root(Path(args.repo))
     cfg = load_config(root, Path(args.config) if args.config else None)
-    size = "solo" if args.solo else args.size
+    size = "solo" if args.solo else (args.size or cfg.default_size)
     if args.mock:
         claude, gemini = mock_claude(), mock_gemini()
     elif args.solo:
@@ -96,8 +96,10 @@ def main(argv: list[str] | None = None) -> int:
 
     run = sub.add_parser("run", help="run a task")
     run.add_argument("task")
-    run.add_argument("--size", choices=["small", "large"], default="large",
-                     help="large (default): Claude plan + audit. small: Gemini only, halts if it grows")
+    run.add_argument("--size", choices=["small", "large"], default=None,
+                     help="small: Gemini implements, Claude only diagnoses a stalled fix loop; halts if the change "
+                          "grows or touches sensitive paths. large: Claude plan + audit. Default: default_size in "
+                          "config (small)")
     run.add_argument("--mock", action="store_true", help="use scripted agents (no model calls)")
     run.add_argument("--solo", action="store_true",
                      help="benchmark baseline: Claude alone does the whole task (edits + shell, sandboxed), same checks")

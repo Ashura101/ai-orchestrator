@@ -1,12 +1,17 @@
 # ai-orchestrator
 
-Splits coding work between **Claude Code** (plans and audits, read-only) and **Antigravity CLI** (implements), to save Claude usage. A deterministic Python orchestrator decides stage order, retries, budgets and when to stop.
+Splits coding work between **Claude Code** and **Antigravity CLI** (Gemini), to save Claude usage. A deterministic Python orchestrator decides stage order, retries, budgets and when to stop.
 
 ```
-large:  Claude plan → Gemini implements each batch → orchestrator verifies (Gemini fixes, ≤3 tries)
-        → Claude audit → Gemini fixes critical/high findings → final verify → FINAL_REPORT.md
-small:  Gemini implements → verify → FINAL_REPORT.md   (halts if it grows or touches sensitive paths)
+small (default):  Gemini implements → verify (Gemini fixes, ≤3 tries; if stuck, Claude diagnoses read-only
+                  and Gemini applies its fix once) → FINAL_REPORT.md
+                  (halts if it changes more than small_max_files files or touches sensitive paths)
+large:            Claude plan → Gemini implements each batch → verify/fix as above
+                  → Claude audit (in the planner's session) → Gemini fixes critical/high findings
+                  → final verify → FINAL_REPORT.md
 ```
+
+**Which mode:** use `small` for well-specified tasks. In the M5 benchmark it spent no Claude on either task and got both right. `large` costs Claude about 1.5× what Claude doing the task alone would, so keep it for ambiguous, cross-cutting or sensitive work. See `docs/M5-benchmark.md`.
 
 ## Setup
 
@@ -22,7 +27,7 @@ Requires `claude` (logged in) and `agy` (signed in once interactively) on PATH.
 
 ```bash
 cd ~/Documents/Work/NeuGo
-ai-work --config ~/Documents/Tool/ai-orchestrator/examples/neugo.ai-work.yaml run "Add X" [--size small] [--mock]
+ai-work --config ~/Documents/Tool/ai-orchestrator/examples/neugo.ai-work.yaml run "Add X" [--size large] [--mock]
 ai-work status            # latest run
 ai-work list
 ```
@@ -66,6 +71,7 @@ Agents never commit. To keep a run's changes, commit in the worktree and merge t
 - **M2 (done):** first live run on NeuGo (7-file refactor, succeeded first try). Follow-ups shipped: quoted front matter + YAML repair, per-criterion audit step, per-call cost on resumed sessions.
 - **M3 (done):** agy containment (sandbox-exec + deny rules + repo fingerprint), failure signatures from check output (no JUnit setup needed), Claude debug escalation with a guided fix (verified live: forced stall, Claude found the planted bug plus one more, Gemini applied the fix, $0.28).
 - **M5 (done, see `docs/M5-benchmark.md`):** `run --solo` runs a Claude-only baseline (Claude does the whole task with edit + shell tools, inside the same write wall; same checks and fix loop, no plan/audit/escalation). `--base <rev>` reruns a task from the commit an earlier run started on.
+- **After M5:** `small` is the default mode (`default_size` in config), with `small_max_files: 15`. The audit resumes the planner's session (`claude.audit_session: plan`, 50–85% cheaper audits). Claude is pinned to Opus 5.5 (`claude.model`).
 - **M4:** per-finding remediation confirmation.
 
 Run tests: `.venv/bin/pytest -q`
